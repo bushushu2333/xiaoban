@@ -1,0 +1,8 @@
+#!/bin/sh
+# POSIX shell wrapper for guarded worker runs without loading user startup profiles.
+app_dir=$(dirname "$0")
+py_bin="$app_dir/../venv/bin/python"
+if [ ! -x "$py_bin" ]; then
+  py_bin=$(command -v python3 || echo python3)
+fi
+exec "$py_bin" -IB "$app_dir/zcode_shell.py" "$@"

@@ -1,0 +1,14 @@
+query Inventory($after:String) {
+  viewer { id login
+    repositories(first:75, after:$after,ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],orderBy:{field:NAME,direction:ASC}) {
+      pageInfo {hasNextPage endCursor} totalCount
+      nodes { id nameWithOwner viewerPermission isArchived isFork pushedAt
+        defaultBranchRef {name target {... on Commit {oid committedDate statusCheckRollup {state}}}}
+        latestRelease {tagName publishedAt}
+        issues(states:OPEN){totalCount}
+        pullRequests(states:OPEN){totalCount}
+      }
+    }
+  }
+  rateLimit {remaining cost}
+}

@@ -1,0 +1,20 @@
+query Details($ids:[ID!]!) {
+  viewer{id}
+  nodes(ids:$ids) {
+    ...on Repository {
+      id nameWithOwner
+      issues(first:40,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}) {
+        totalCount pageInfo{hasNextPage endCursor}
+        nodes {number createdAt updatedAt assignees(first:20){nodes{login}}}
+      }
+      pullRequests(first:30,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){
+        totalCount pageInfo{hasNextPage endCursor}
+        nodes{number createdAt updatedAt isDraft headRefOid reviewDecision author{login}
+          assignees(first:20){nodes{login}}
+          reviewRequests(first:20){nodes{requestedReviewer{... on User{login}}}}
+          commits(last:1){nodes{commit{statusCheckRollup{state}}}}}
+      }
+    }
+  }
+  rateLimit{remaining cost}
+}

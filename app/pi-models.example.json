@@ -1,0 +1,37 @@
+{
+  "providers": {
+    "bigmodel": {
+      "api": "openai-completions",
+      "apiKey": "$ZZ_PLAN",
+      "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+      "models": [
+        {
+          "id": "GLM-5.4",
+          "reasoning": true,
+          "compat": {
+            "supportsDeveloperRole": false,
+            "supportsStore": false,
+            "supportsReasoningEffort": true,
+            "maxTokensField": "max_tokens"
+          }
+        }
+      ]
+    },
+    "kimi": {
+      "api": "openai-completions",
+      "apiKey": "$ZZ_PLAN",
+      "baseUrl": "https://api.kimi.com/coding/v1",
+      "models": [
+        {
+          "id": "k3",
+          "reasoning": true,
+          "compat": {
+            "supportsDeveloperRole": false,
+            "supportsStore": false,
+            "supportsReasoningEffort": true
+          }
+        }
+      ]
+    }
+  }
+}

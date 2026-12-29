@@ -1,0 +1,33 @@
+#!/bin/sh
+# A scratch projection keeps real .git/config (possibly containing secrets) unreadable.
+set -eu
+while [ "${1:-}" = "-C" ]; do
+  cd -- "$2"
+  shift 2
+done
+root=$PWD
+while [ ! -d "$root/.git" ] && [ "$root" != "/" ]; do
+  root=$(dirname "$root")
+done
+git_bin=""
+for candidate in /usr/bin/git /opt/homebrew/bin/git /usr/local/bin/git; do
+  if [ -x "$candidate" ]; then
+    git_bin="$candidate"
+    break
+  fi
+done
+if [ -z "$git_bin" ]; then
+  echo "git not found" >&2
+  exit 127
+fi
+if [ "$root" = "/" ]; then
+  exec "$git_bin" "$@"
+fi
+d=$(mktemp -d "${TMPDIR:-/tmp}/git.XXXXXX")
+cp "$root/.git/HEAD" "$d/"
+for x in refs objects index logs packed-refs shallow; do
+  if [ -e "$root/.git/$x" ]; then
+    ln -s "$root/.git/$x" "$d/$x"
+  fi
+done
+exec "$git_bin" --git-dir="$d" --work-tree="$root" "$@"

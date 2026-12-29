@@ -1,0 +1,178 @@
+"""HTTP(S) and DNS in the read sandbox, credentialled SSH and GitHub via separate adapters."""
+from pathlib import Path
+import json, os, re, shlex, shutil, signal, ssl, subprocess, sys, tempfile
+try:
+    import certifi
+    _CA = str(Path(certifi.where()).resolve())
+except ImportError:
+    _CA = str(Path(ssl.get_default_verify_paths().cafile or '/etc/ssl/cert.pem').resolve())
+from privacy import scrub
+from net_read import proxy_env,sandbox_network
+
+Z=Path(__file__).resolve().parents[1]
+WORK=Z/'work'
+PATH='/Library/Developer/CommandLineTools/usr/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+GH=shutil.which('gh',path=PATH) or '/opt/homebrew/bin/gh'
+SSL_CERT=_CA
+ENV=dict(SSL_CERT_FILE=SSL_CERT,HOME=str(Path.home()),LANG='en_US.UTF-8',PATH=PATH,GIT_OPTIONAL_LOCKS='0',
+         GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',
+         PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',PAGER='cat',LC_ALL='en_US.UTF-8')
+PROFILE=r'''(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read file-read*)
+(allow file-write* (literal "/dev/null") (subpath (param "SCRATCH")))
+(deny file-read-data
+  (subpath (param "BACKUP"))
+  (subpath (param "WX"))
+  (subpath (param "OLD"))
+  (subpath (param "DB"))
+  (subpath (param "LOGS"))
+  (regex #"(^|/)([.]xiaoban/(rollback|logs|data)|[.]claude[.]json|[.]zsh_history|[.]bash_history|[.]python_history|[.]zsh_sessions|[.]local/share/keyrings|[.]config|[.]codex/[^/]*(auth|account|credential|secret)[^/]*|[.]codex/[.]credentials[.]json|[.]codex/[.]codex-global-state[.]json|[.]zcode/(v2/[^/]*config[^/]*|cli/[^/]*config[^/]*)|[.]gnupg|Library/Keychains|Library/Application Support/(Google|BraveSoftware|Firefox|Microsoft Edge|Arc)|Library/Safari|[.]cache/(gh|claude)|[.]git/config|[.]kube|[.]gemini/[^/]*(auth|creds)[^/]*|[.]gitconfig|[.]zshrc|[.]bashrc|[.]zprofile|[.]profile|[.]zshenv|[.]bash_profile|[^/]*[.]env|[.]credentials[.]json|[.]history|[.]mcp[.]json|[.]gitcookies|[.]npmrc|[.]netrc|[.]pgpass|[.]my[.]cnf)(/|$)")
+  (regex #"(^|/)([.]ssh|[.]lark-cli|[.]feishu-cli|[.]config/lark-cli|Library/Application Support/lark-cli|[.]claude/(settings([.]local)?[.]json|[.]credentials[.]json)|[.]config/(opencode|kimi)|[.]curlrc|[.]authinfo|[.]wgetrc|[.]gemini/settings[.]json|[.]config/claude|[.]kimi/config[.]toml|[.]config/git/credentials|[.]gnupg|[.]aws|[.]kube|[.]azure|[.]docker|[.]config/(gh|gcloud)|Keychains|Cookies|Login Data|[.]password-store|[.]netrc|[.]npmrc|[.]pypirc|[.]git-credentials|[.]env([.][^/]*)?|[.]auth|[.]secrets?|auth[.]json|[.]claude[.]json|[.]codex/config[.]toml|[.]zcode/cli/config[.]toml|[.]auth[.]json|[.]zcode/v2/[^/]*config[^/]*[.]json|[.]zcode/cli/config[.]json|credentials[^/]*|[^/]*[.](key|pem|p12|pfx|kdbx)|id_(rsa|ed25519)|[^/]*[.]context-tokens[.]json)(/|$)"))
+(allow file-read-data (literal "/private/etc/ssl/cert.pem") (literal (param "CA")))
+'''
+
+def _run(cmd,env,cwd,timeout=30,stdin=None):
+    # Bound the pipe and kill the process group so a background process can't outlive the read.
+    import selectors,time
+    with tempfile.TemporaryFile() as data:
+        if stdin:
+            data.write(stdin.encode()); data.seek(0)
+        p=subprocess.Popen(cmd,cwd=cwd,env=env,stdin=data,stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT,start_new_session=True)
+        out=bytearray()
+        deadline=time.monotonic()+timeout
+        with selectors.DefaultSelector() as io:
+            io.register(p.stdout,selectors.EVENT_READ)
+            try:
+                while len(out)<1500000:
+                    if not io.select(max(0,deadline-time.monotonic())):break
+                    buf=os.read(p.stdout.fileno(),65536)
+                    if not buf:break
+                    out.extend(buf)
+                if len(out)<1500000:
+                    try:p.wait(timeout=max(.1,deadline-time.monotonic()))
+                    except subprocess.TimeoutExpired:pass
+            finally:
+                try:os.killpg(p.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                p.wait();p.stdout.close()
+    body=scrub(out.decode('utf8','replace'))
+    return dict(exit_code=p.returncode,output=body[:32000],truncated=len(body)>32000)
+
+def safe_endpoint(endpoint):
+    from urllib.parse import unquote
+    return not re.search(r'(?i)(?:^|/)(?:[.]env[^/]*|secrets?|credentials?|private|auth[.]json|hooks?|tokens?|api[_-]?keys?|variables|codespaces|actions/artifacts)(?:[.?/]|$)|[.][.]|[%{}]', unquote(endpoint))
+
+def github(endpoint='',query='',page=1,repo='',limit=6):
+    """Authenticated GET using the dedicated GitHub client, with short projections."""
+    if not repo and not endpoint:endpoint="search/repositories" if query else "user/repos"
+    if repo:
+        if not re.fullmatch(r'[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?',repo) or '..' in repo:
+            raise ValueError('请给出仓库名或 owner/repo。')
+        if '/' not in repo:
+            matches=_run([GH,'repo','list','--limit','600','--json','nameWithOwner','--jq','.[].nameWithOwner'],dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK)
+            candidates=[x for x in matches['output'].splitlines() if x.split('/')[-1].casefold()==repo.casefold()]
+            if len(candidates)!=1:return dict(error='未唯一匹配，请用 owner/repo 或搜索。',matches=candidates[:6])
+            repo=candidates[0]
+        endpoint='repos/'+repo+'/'+(endpoint or 'commits').strip('/')
+    if not re.fullmatch(r'/?(?:user(?:/repos)?|users/[\w.-]+(?:/repos)?|search/(?:repositories|issues|code|commits)|repos/[\w.-]+/[\w.-]+(?:/[\w./@+-]+)?)',endpoint) or '..' in endpoint:
+        raise ValueError('请使用 GitHub 相对路径，如 user/repos 或 repos/账号/仓库/commits。')
+    if not safe_endpoint(endpoint):raise ValueError("不允许读取凭据或私有配置。")
+    cmd=[GH,'api','--hostname','github.com','--method','GET',endpoint,'-f','per_page='+str(min(30,max(int(limit or 6),1))),'-f',f'page={int(page or 1)}']
+    if query:cmd+=['-f','q='+query]
+    r=_run(cmd,dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK)
+    if r['exit_code']:return dict(error=r['output'][:300],exit_code=r['exit_code'])
+    def brief(obj):
+        if not isinstance(obj,dict):return obj
+        if 'items' in obj:return dict(total=obj.get('total_count'),items=[brief(x) for x in obj['items']])
+        if 'commit' in obj and 'sha' in obj:
+            commit=obj['commit']
+            return dict(sha=obj['sha'][:12],message=commit.get('message','')[:260],date=(commit.get('author') or {}).get('date'),url=obj.get('html_url'))
+        if obj.get('full_name') or obj.get('html_url') or obj.get('login'):
+            keys='login full_name visibility description name path sha default_branch size html_url updated_at pushed_at open_issues_count title number state draft merged_at'.split()
+            return {k:obj[k] for k in keys if k in obj}
+        return obj
+    try:data=json.loads(r['output'])
+    except ValueError:return dict(output=r['output'][:4500],partial=True)
+    items=[brief(x) for x in data] if isinstance(data,list) else brief(data)
+    return dict(source='github.com/'+endpoint,result=items) if len(str(items))<=5500 else dict(output=str(items)[:5500],partial=True)
+
+def gh(args):
+    if not args or args[0].startswith('-'):raise ValueError('请用只读 gh api、repo、pr、issue、release、run 或 search。')
+    if args[0]=='api':
+        if len(args)<2 or not safe_endpoint(args[1]) or not re.fullmatch(r'/?(?:repos/|search/|users?/|orgs/|user$)[\w@/.?&=:+%,-]*',args[1]) or '..' in args[1]:
+            raise ValueError('请指定 GitHub 相对 API 路径。')
+        args=['api',args[1],'--method','GET',*args[2:]]
+    elif not (len(args)>=2 and (
+        args[0] in ('repo','pr','issue','release','run','workflow') and args[1] in ('view','list','diff','checks','status')
+        or args[0]=='search' and args[1] in ('code','repos','issues','prs','commits'))):
+        raise ValueError('GitHub 只读入口不执行写入，请核实需求。')
+    # No --web, --hostname, --template, @file, upload, headers or extensions.
+    pairs={'--jq','-q','--json','-R','--repo','-L','--limit','--state','--branch','--author','--owner','--language','--visibility','--method','-X'}
+    i=2
+    while i<len(args):
+        arg=args[i]
+        if arg in pairs:
+            if i+1>=len(args) or args[i+1].startswith('-') or arg in ('-X','--method') and args[i+1]!='GET':raise ValueError('仅支持只读参数。')
+            if arg in ('--jq','-q') and ('env' in args[i+1] or '@' in args[i+1]):raise ValueError('仅使用普通 jq 查询。')
+            if arg in ('--repo','-R') and not re.fullmatch(r'[\w.-]+/[\w.-]+',args[i+1]):raise ValueError('使用 owner/repo。')
+            i+=2
+        else:
+            if arg.startswith('-') and arg not in ('--comments','--paginate','--slurp','--name-only','--archived','--no-archived'):raise ValueError('请简化 gh 参数。')
+            if any(x in arg for x in ('://','..')) or (arg.count('/')>1 and args[0]!='api'):raise ValueError('请使用 github.com 上的仓库名。')
+            i+=1
+    return _run([GH,*args],dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK)
+
+from ssh_read import diagnostic, hosts as ssh_hosts
+
+def ssh_read(host,command):
+    return diagnostic(host,command,_run,ENV,WORK)
+
+def ssh_health(args):
+    if len(args)<2:raise ValueError('用 ssh_hosts 查看别名，用 ssh_read 查询。')
+    return ssh_read(args[0],' '.join(args[1:]))
+
+def run(args,python=False):
+    text=args['code' if python else 'command']
+    if re.search(r"""(?ix)(?:\b(?:requests|httpx|session|client)\s*[.]\s*(?:put|post|patch|delete)\s*[(]|\b(?:method\s*=\s*|request\s*[(\s]+|-[Xx]\s*)["']?(?:POST|PATCH|PUT|DELETE)\b|\bcurl\b[^|;\n]*?\s(?:--(?:data(?:-[a-z]+)?|json|form|upload-file)|-[dFT])(?:[\s=]|$))""",text):
+        raise ValueError('只读终端不能发起写请求，请用对应的确认工具。')
+    cwd=Path(args.get('workdir') or args.get('cwd') or WORK).expanduser().resolve(strict=True)
+    if not python and text.lstrip().startswith(('ssh ','/usr/bin/ssh ')):
+        words=shlex.split(text)
+        if len(words)>1 and not words[1].startswith('-'):
+            return ssh_health(words[1:])
+    if not python and text.lstrip().startswith(('gh ','/opt/homebrew/bin/gh ')):
+        parts=shlex.split(text)
+        if '|' not in parts:return gh(parts[1:])
+        # Pipe only the response into a fresh, credential-free sandbox.
+        lexer=shlex.shlex(text,posix=True,punctuation_chars='|')
+        lexer.whitespace_split=True
+        head=[]
+        for part in lexer:
+            if part=='|':break
+            head.append(part)
+        result=gh(head[1:])
+        if result['exit_code']:return result
+        data=result['output']
+        text=text[lexer.instream.tell()-1:].lstrip('| ')
+    else:
+        data=None
+    with tempfile.TemporaryDirectory(prefix='xb-read-') as tmp:
+        scratch=Path(tmp).resolve()
+        proxies=proxy_env(text)
+        env=dict(ENV,**proxies,TMPDIR=str(scratch)+'/',TMPPREFIX=str(scratch/'zsh'),PATH=str(Path(sys.executable).parent)+':'+PATH)
+        (scratch/'git').symlink_to(Path(__file__).with_name('git-read'))
+        env['PATH']=str(scratch)+':'+env['PATH']
+        shell_cmd=([sys.executable,'-IB','-'] if python else
+                   (['/bin/zsh','-f','-o','POSIX_BUILTINS','-o','SH_WORD_SPLIT','-c',text]
+                    if Path('/bin/zsh').exists() else ['/bin/sh','-c',text]))
+        if sys.platform=='darwin' and Path('/usr/bin/sandbox-exec').exists():
+            cmd=['/usr/bin/sandbox-exec','-D','SCRATCH='+str(scratch),'-D','BACKUP='+str(Z/'backup'),
+                 '-D','OLD='+str(Z/'rollback'),'-D','DB='+str(Z/'data'),'-D','LOGS='+str(Z/'logs'),
+                 '-D','WX='+str(Z/'data/weixin'),'-D','CA='+_CA,
+                 '-p',PROFILE+sandbox_network(text,proxies),*shell_cmd]
+        else:
+            cmd=shell_cmd
+        res=_run(cmd,env,cwd,min(90,max(1,int(args.get('timeout') or 40))),text if python else data)
+        return res

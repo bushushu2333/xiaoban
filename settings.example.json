@@ -1,0 +1,19 @@
+{
+  "assistant_name": "小伴",
+  "owner_title": "主人",
+  "plans": [],
+  "api": [
+    [
+      "deepseek",
+      "https://api.deepseek.com/v1",
+      "deepseek-chat"
+    ]
+  ],
+  "diary": "22:30",
+  "active_hours": [8, 22],
+  "reflect_minutes": 90,
+  "timezone": "Asia/Shanghai",
+  "task_board_path": "",
+  "glossary": {},
+  "blocked_gateways": []
+}

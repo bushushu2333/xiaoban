@@ -1,0 +1,23 @@
+# Runtime state, databases, logs, secrets, and user workspace
+data/
+logs/
+work/
+rollback/
+settings.json
+app/pi-models.json
+.env
+.env.*
+!.env.example
+
+# Python / Node / Editor artifacts
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
