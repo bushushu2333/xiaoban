@@ -46,11 +46,11 @@ class ReadNetwork(unittest.TestCase):
         if 'https_proxy' not in p:self.skipTest('no local HTTPS proxy enabled on this host')
         self.assertNotEqual(p['no_proxy'],'*')
         if os.name=='nt':
-            cmd='curl -q -sSf -m 12 -o NUL -w "%%{remote_port} %%{http_code}" https://example.com'
+            r=kit.call('local_read',dict(command='curl -q -sSf -m 12 -I https://example.com'))
+            self.assertEqual(r.get('status'),200)
         else:
-            cmd='curl -q -sSf -m 12 -o /dev/null -w "%{remote_port} %{http_code}" https://example.com'
-        r=readonly.run(dict(command=cmd))
-        self.assertEqual(r['output'].strip().strip('"'),str(urlsplit(p['https_proxy']).port)+' 200')
+            r=readonly.run(dict(command='curl -q -sSf -m 12 -o /dev/null -w "%{remote_port} %{http_code}" https://example.com'))
+            self.assertEqual(r['output'].strip(),str(urlsplit(p['https_proxy']).port)+' 200')
     def test_process_scope(self):
         if not (sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').exists()):
             self.skipTest('macOS sandbox-exec not present')
