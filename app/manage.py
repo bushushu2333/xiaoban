@@ -119,18 +119,28 @@ WantedBy=default.target
     return path
 
 
-def _win_launcher_path():
-    return DATA / 'start-xiaoban.vbs'
+def _win_script_path():
+    base = Path(os.environ.get('LOCALAPPDATA') or DATA) / 'AilebotXiaoBan'
+    base.mkdir(parents=True, exist_ok=True)
+    return base / 'start-xiaoban.ps1'
 
 
 def _write_win_launcher():
     py = _python_bin()
-    pyw = str(Path(py).with_name('pythonw.exe'))
-    exe = pyw if Path(pyw).exists() else py
-    cmd = f'"{exe}" -X utf8 -IB "{ROOT / "app/service.py"}"'
-    vbs = f'Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.CurrentDirectory = "{WORK}"\r\nWshShell.Run {json.dumps(cmd)}, 0, False\r\n'
-    path = _win_launcher_path()
-    path.write_text(vbs, encoding='utf-8')
+    svc = str(ROOT / 'app/service.py')
+    out_log = str(LOGS / 'stdout.log')
+    err_log = str(LOGS / 'stderr.log')
+    ps1 = (
+        "$ErrorActionPreference = 'Stop'\r\n"
+        "$ProgressPreference = 'SilentlyContinue'\r\n"
+        f"$worker = Start-Process -FilePath '{py}' -ArgumentList @('-X','utf8','-B','{svc}') "
+        f"-PassThru -NoNewWindow -WorkingDirectory '{WORK}' "
+        f"-RedirectStandardOutput '{out_log}' -RedirectStandardError '{err_log}'\r\n"
+        "$worker.WaitForExit()\r\n"
+        "exit $worker.ExitCode\r\n"
+    )
+    path = _win_script_path()
+    path.write_text(ps1, encoding='utf-8-sig')
     return path
 
 
@@ -149,37 +159,22 @@ def install_service():
             subprocess.run(['systemctl', '--user', 'enable', '--now', 'xiaoban.service'], check=False)
         print(f'已写入 systemd 用户服务: {unit}')
     elif IS_WIN:
-        vbs = _write_win_launcher()
-        startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup'
-        if startup.is_dir():
-            shutil.copy2(vbs, startup / 'AilebotXiaoBan.vbs')
-            print(f'已安装 Windows 开机自启脚本: {startup / "AilebotXiaoBan.vbs"}')
-        py = _python_bin()
-        pyw = str(Path(py).with_name('pythonw.exe'))
-        exe = pyw if Path(pyw).exists() else py
-        cmdline = f'"{exe}" -X utf8 -IB "{ROOT / "app/service.py"}"'
-        ps_cmd = (
-            f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-            f"-Arguments @{{CommandLine={json.dumps(cmdline)}; CurrentDirectory={json.dumps(str(WORK))}}}; "
-            f"exit $r.ReturnValue"
+        ps1 = _write_win_launcher()
+        setup = DATA / 'install-task.ps1'
+        setup.write_text(
+            "$ErrorActionPreference = 'Stop'\r\n"
+            "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited\r\n"
+            "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew "
+            "-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries\r\n"
+            f"$taskArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{ps1}\"'\r\n"
+            f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs -WorkingDirectory '{ROOT}'\r\n"
+            "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\r\n"
+            f"Register-ScheduledTask -TaskName '{WIN_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null\r\n"
+            f"Start-ScheduledTask -TaskName '{WIN_TASK}'\r\n",
+            encoding='utf-8-sig',
         )
-        res = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], capture_output=True)
-        if res.returncode != 0:
-            flags = (
-                getattr(subprocess, 'DETACHED_PROCESS', 0)
-                | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-                | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            )
-            subprocess.Popen(
-                [exe, '-X', 'utf8', '-IB', str(ROOT / 'app/service.py')],
-                cwd=WORK,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=flags,
-                close_fds=True,
-            )
-        print('已在后台启动 Windows 小伴服务。')
+        subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(setup)], check=True)
+        print(f'已安装并启动 Windows 后台常驻任务: {WIN_TASK}')
     else:
         raise SystemExit('当前系统请直接使用前台运行模式: python app/manage.py run')
 
@@ -196,10 +191,13 @@ def uninstall_service():
         _linux_unit_path().unlink(missing_ok=True)
         print('已卸载 systemd 用户服务。')
     elif IS_WIN:
+        subprocess.run(
+            ['powershell.exe', '-NoProfile', '-Command', f"Stop-ScheduledTask -TaskName '{WIN_TASK}' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '{WIN_TASK}' -Confirm:$false -ErrorAction SilentlyContinue"],
+            check=False,
+        )
         startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup/AilebotXiaoBan.vbs'
         startup.unlink(missing_ok=True)
-        _win_launcher_path().unlink(missing_ok=True)
-        print('已移除 Windows 开机自启脚本（如需停止正在运行的进程请在任务管理器结束 pythonw）。')
+        print(f'已卸载 Windows 后台常驻任务: {WIN_TASK}')
     else:
         print('当前系统未安装系统守护服务。')
 
@@ -211,8 +209,12 @@ def _service_loaded():
         r = subprocess.run(['systemctl', '--user', 'is-active', 'xiaoban.service'], capture_output=True)
         return r.returncode == 0
     if IS_WIN:
-        startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup/AilebotXiaoBan.vbs'
-        return startup.is_file()
+        r = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-Command', f"(Get-ScheduledTask -TaskName '{WIN_TASK}' -ErrorAction SilentlyContinue).State"],
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip() == 'Running'
     return False
 
 
