@@ -157,20 +157,28 @@ def install_service():
         py = _python_bin()
         pyw = str(Path(py).with_name('pythonw.exe'))
         exe = pyw if Path(pyw).exists() else py
-        flags = (
-            getattr(subprocess, 'DETACHED_PROCESS', 0)
-            | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-            | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        cmdline = f'"{exe}" -X utf8 -IB "{ROOT / "app/service.py"}"'
+        ps_cmd = (
+            f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{CommandLine={json.dumps(cmdline)}; CurrentDirectory={json.dumps(str(WORK))}}}; "
+            f"exit $r.ReturnValue"
         )
-        subprocess.Popen(
-            [exe, '-X', 'utf8', '-IB', str(ROOT / 'app/service.py')],
-            cwd=WORK,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            close_fds=True,
-        )
+        res = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], capture_output=True)
+        if res.returncode != 0:
+            flags = (
+                getattr(subprocess, 'DETACHED_PROCESS', 0)
+                | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            )
+            subprocess.Popen(
+                [exe, '-X', 'utf8', '-IB', str(ROOT / 'app/service.py')],
+                cwd=WORK,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
         print('已在后台启动 Windows 小伴服务。')
     else:
         raise SystemExit('当前系统请直接使用前台运行模式: python app/manage.py run')
