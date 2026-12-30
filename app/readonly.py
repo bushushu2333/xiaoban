@@ -18,6 +18,9 @@ SSL_CERT=_CA
 ENV=dict(SSL_CERT_FILE=SSL_CERT,HOME=str(Path.home()),LANG='en_US.UTF-8',PATH=PATH,GIT_OPTIONAL_LOCKS='0',
          GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='NUL' if IS_WIN else '/dev/null',
          PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',PAGER='cat',LC_ALL='en_US.UTF-8',PYTHONUTF8='1')
+if IS_WIN:
+    for _k in ('SystemRoot','WINDIR','ComSpec','USERPROFILE','APPDATA','LOCALAPPDATA','ProgramData','PATHEXT'):
+        if os.environ.get(_k):ENV[_k]=os.environ[_k]
 PROFILE=r'''(version 1)
 (deny default)
 (allow process-exec process-fork sysctl-read file-read*)
@@ -192,8 +195,12 @@ def run(args,python=False):
         if python:
             shell_cmd=[sys.executable,'-X','utf8','-IB','-']
         elif IS_WIN:
-            ps=shutil.which('powershell') or 'powershell.exe'
-            shell_cmd=[ps,'-NoProfile','-NonInteractive','-Command',text]
+            git_exe=shutil.which('git',path=PATH)
+            git_bash=(Path(git_exe).parents[1]/'usr/bin/bash.exe') if git_exe else None
+            if git_bash and git_bash.is_file():
+                shell_cmd=[str(git_bash),'--noprofile','--norc','-c',text]
+            else:
+                shell_cmd=[os.environ.get('ComSpec') or 'cmd.exe','/d','/c',text]
         elif Path('/bin/zsh').exists():
             shell_cmd=['/bin/zsh','-f','-o','POSIX_BUILTINS','-o','SH_WORD_SPLIT','-c',text]
         else:

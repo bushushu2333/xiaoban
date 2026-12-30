@@ -28,7 +28,7 @@ def load(path,default=None):
  return default
 def save(path,data):
  if path.is_symlink():raise ValueError()
- with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as f:
+ with tempfile.NamedTemporaryFile('w',dir=path.parent,encoding='utf-8',delete=False) as f:
   if isinstance(data,str):f.write(data)
   else:json.dump(data,f,ensure_ascii=False,separators=(',',':'))
   f.flush();os.fsync(f.fileno())

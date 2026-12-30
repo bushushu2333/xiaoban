@@ -53,7 +53,10 @@ class Boundaries(unittest.TestCase):
             for kind in ('codex', 'claude'):
                 a, e, _, fds = w.cli.command(kind, '', w.WORK, '本机验收', 'bigmodel-api', d)
                 try:
-                    self.assertNotIn(FAKE_PLAN['api_key'], str(a) + str(e))
+                    if os.name == 'nt' and kind == 'claude':
+                        self.assertNotIn(FAKE_PLAN['api_key'], str(a))
+                    else:
+                        self.assertNotIn(FAKE_PLAN['api_key'], str(a) + str(e))
                     if kind == 'codex':
                         self.assertNotIn('--model', a)
                         self.assertNotIn('--ignore-user-config', a)

@@ -108,7 +108,7 @@ def _folder(job):
     return RUNS/str(job)
 
 def _save(folder,r):
-    with tempfile.NamedTemporaryFile(dir=folder,mode='w',delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=folder,mode='w',encoding='utf-8',delete=False) as f:
         json.dump(r,f,ensure_ascii=False)
         f.flush()
         os.fsync(f.fileno())

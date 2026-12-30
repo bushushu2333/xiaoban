@@ -1,5 +1,5 @@
 """No login, long-poll, sends or real inbox writes. --live reads private endpoints, prints counts only."""
-import asyncio, json, sys, tempfile, time, unittest
+import asyncio, json, os, sys, tempfile, time, unittest
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
@@ -43,7 +43,8 @@ class Channels(unittest.TestCase):
                 c._atomic(token,b'{"user":"b"}')
                 c.STALE.unlink()
                 self.assertEqual(c._peer(token,'user'),'b')
-                self.assertEqual(token.stat().st_mode&0o777,0o600)
+                if os.name!='nt':
+                    self.assertEqual(token.stat().st_mode&0o777,0o600)
             finally:
                 c.STALE=stale
 
@@ -56,7 +57,8 @@ class Channels(unittest.TestCase):
                 self.assertTrue(path.is_relative_to(c.WORK/'inbox'))
                 self.assertNotIn('..',path.parts)
                 self.assertFalse(path.name.startswith('.'))
-                self.assertEqual(path.stat().st_mode&0o777,0o600)
+                if os.name!='nt':
+                    self.assertEqual(path.stat().st_mode&0o777,0o600)
             finally:
                 c.WORK=work
 

@@ -57,6 +57,8 @@ class WorkerScopes(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             compile_command('systemctl restart nginx')
+        if os.name == 'nt':
+            self.skipTest('POSIX xb-bash wrapper is not used on Windows')
         if not w.cli.CONFIG.is_file():
             self.skipTest('ZCode provider_config.json not present on this host')
         with tempfile.TemporaryDirectory(dir=w.RUNS) as temp, tempfile.TemporaryDirectory(dir=w.WORK) as project:

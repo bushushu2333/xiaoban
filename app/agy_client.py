@@ -14,7 +14,7 @@ WAIT = 150
 OFF = 'Antigravity 尚未接单。请在 Automations 启用「小伴 · Antigravity 派单」，点 Run Now 或等一分钟，再重新派单。'
 
 def _write(path, doc):
-    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as out:
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, encoding='utf-8', delete=False) as out:
         json.dump(doc, out, ensure_ascii=False)
         out.flush()
         os.fsync(out.fileno())

@@ -257,14 +257,17 @@ def render(old, a, today):
 
 
 def atomic(path, content):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
-            tmp.replace(path)
-        finally:
+        tmp.replace(path)
+        tmp = None
+    finally:
+        if tmp is not None:
             tmp.unlink(missing_ok=True)
 
 
