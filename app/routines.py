@@ -122,7 +122,7 @@ async def finish_reminders(pa):
 async def github(pa):
     d=pa.d
     cfg=gh_watch.load(gh_watch.DATA/'config.json')
-    if not cfg['enabled']:return
+    if not cfg or not cfg.get('enabled'):return
     t=int(time.time());old=d.get('github',{})
     if old and old.get('viewer')!=cfg['id']:raise ValueError('identity')
     current=await asyncio.to_thread(gh_watch.fetch,cfg,old,t)
