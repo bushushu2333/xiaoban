@@ -7,6 +7,7 @@ import requests
 from dotenv import dotenv_values
 from privacy import scrub
 from private_config import private_read
+from platform_compat import is_owned_by_me
 
 BASE = Path(__file__).resolve().parents[1]
 D, WORK = BASE/'data', BASE/'work'
@@ -190,7 +191,7 @@ def _save(mid,name,blob):
     name = re.sub(r'[^\w. ()-]','_',scrub(str(name))).strip('. ')[:55] or '附件.bin'
     folder = WORK/'inbox'/hashlib.sha256(mid.encode()).hexdigest()[:24]
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    if folder.resolve()!=folder or folder.stat().st_uid!=os.getuid():
+    if folder.resolve()!=folder or not is_owned_by_me(folder.stat()):
         raise ValueError()
     dest = folder/name
     _atomic(dest,blob)

@@ -4,6 +4,7 @@ from io import BytesIO
 import os,re,stat,zipfile
 from xml.etree import ElementTree
 from privacy import scrub
+from platform_compat import is_owned_by_me, open_nofollow_ro
 
 TYPES={'pptx','docx','xlsx','pdf','csv','md','txt','png','jpg','jpeg','webp','html','json','svg'}
 MAX=30*1024*1024
@@ -50,9 +51,9 @@ def inspect(root,name,after):
     root=Path(root)
     p=root/relative(root,name)
     if p.resolve(strict=True)!=p or p.is_symlink():raise ValueError('无法核对真实产物路径')
-    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+    with open_nofollow_ro(p) as f:
         st=os.fstat(f.fileno())
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1
+        if (not stat.S_ISREG(st.st_mode) or not is_owned_by_me(st) or st.st_nlink!=1
             or st.st_mtime<after or st.st_size>MAX):raise ValueError('没有找到本轮可验证产物')
         blob=f.read(MAX+1)
         if st.st_mtime_ns!=os.fstat(f.fileno()).st_mtime_ns:raise ValueError('产物仍在变化')

@@ -12,14 +12,15 @@ from html import unescape
 from pathlib import Path
 
 from dotenv import dotenv_values
+from platform_compat import IS_WIN, build_path, chmod_private, find_bin, is_owned_by_me
 from privacy import scrub
 from private_config import private_read
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
 _CHAT = ''
-_PATH = '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:' + str(Path.home() / '.npm-global/bin') + ':' + str(Path.home() / '.local/bin')
-_CLI = Path(shutil.which('lark-cli', path=_PATH) or (Path.home() / '.npm-global/bin/lark-cli'))
+_PATH = build_path()
+_CLI = Path(find_bin('lark-cli', fallback=str(Path.home() / '.npm-global/bin/lark-cli')))
 _ENV = dict(
     HOME=str(Path.home()),
     PATH=_PATH,
@@ -27,6 +28,10 @@ _ENV = dict(
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER='1',
     LARKSUITE_CLI_NO_SKILLS_NOTIFIER='1',
 )
+if IS_WIN:
+    for _k in ('USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'ComSpec', 'TEMP', 'TMP'):
+        if os.environ.get(_k):
+            _ENV[_k] = os.environ[_k]
 _RESOURCE = re.compile(
     r'<(?:file|video|media|audio)\s+key="(file_[\w-]+)"(?:\s+name="([^"]*)")?[^>]*?/>|!\[[^\]\n]*\]\((img_[\w-]+)\)|\[[^\]\n:]{1,12}:\s*(img_[\w-]+)\]'
 )
@@ -163,13 +168,13 @@ def _download(resource):
         st = target.lstat()
         if (
             not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.getuid()
+            or not is_owned_by_me(st)
             or st.st_nlink != 1
             or st.st_size <= 0
             or st.st_size != int(data['size_bytes'])
         ):
             raise ValueError('附件不完整，未交付。')
-        target.chmod(0o600)
+        chmod_private(target, 0o600)
         return dict(source='主人飞书自聊', name=name, temporary_path=str(target), size_bytes=st.st_size)
     except Exception:
         shutil.rmtree(root, ignore_errors=True)

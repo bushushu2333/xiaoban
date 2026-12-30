@@ -1,16 +1,16 @@
 """The sole live owner of channels, PA state, and periodic scheduling."""
 import asyncio
-import fcntl
 import json
 import logging
-import os
 import sys
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-os.umask(0o077)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_compat import lock_file, open_lock_file, umask_private
+
+umask_private()
 
 from assistant import PA
 from brain import dump
@@ -26,11 +26,11 @@ async def main():
     (ROOT / 'logs').mkdir(mode=0o700, parents=True, exist_ok=True)
     (ROOT / 'work/diary').mkdir(mode=0o700, parents=True, exist_ok=True)
     d = Ledger()
-    lock = open(DATA / 'service.lock', 'a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock = open_lock_file(DATA / 'service.lock')
+    lock_file(lock, blocking=False)
     log = logging.getLogger()
     log.setLevel(logging.WARNING)
-    handler = RotatingFileHandler(ROOT / 'logs/service.log', maxBytes=1024**2, backupCount=3)
+    handler = RotatingFileHandler(ROOT / 'logs/service.log', maxBytes=1024**2, backupCount=3, encoding='utf-8')
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     log.addHandler(handler)
     profile = DATA / 'pi'
@@ -43,7 +43,9 @@ async def main():
             with (profile / name).open('xb') as out:
                 out.write(template.read_bytes())
         if name == 'models.json' and Path(__file__).with_name('pi-models.json').exists():
-            if json.loads((profile / name).read_text()) != json.loads(Path(__file__).with_name('pi-models.json').read_text()):
+            if json.loads((profile / name).read_text(encoding='utf-8')) != json.loads(
+                Path(__file__).with_name('pi-models.json').read_text(encoding='utf-8')
+            ):
                 raise ValueError('请核对 Pi 套餐入口')
     p = PA(d)
     if '--preflight' in sys.argv:
@@ -71,7 +73,7 @@ async def main():
             report['chat'] = len(result) > 0
         except Exception as e:
             report['chat'] = type(e).__name__
-        (DATA / 'preflight.json').write_text(dump(report))
+        (DATA / 'preflight.json').write_text(dump(report), encoding='utf-8')
         return
     d.set('feishu', '连接中')
     d.set('weixin', '连接中')

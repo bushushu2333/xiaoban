@@ -6,6 +6,7 @@ import shlex
 import shutil
 import sys
 from privacy import scrub
+from platform_compat import is_owned_by_me, is_private_mode
 
 ALIAS=re.compile(r'[^\W_][\w.-]{0,99}')
 SERVICE=re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_@.-]{0,100}')
@@ -18,10 +19,10 @@ OPTIONS=('BatchMode=yes','ConnectTimeout=7','ConnectionAttempts=1','StrictHostKe
 def hosts(config=None):
     p=Path(config or Path.home()/'.ssh/config')
     st=p.lstat()
-    if p.is_symlink() or not p.is_file() or st.st_uid!=os.getuid() or st.st_mode&0o022:
+    if p.is_symlink() or not p.is_file() or not is_owned_by_me(st) or not is_private_mode(st, 0o022):
         raise PermissionError('SSH 配置权限异常。')
     names=[]
-    for line in p.read_text().splitlines():
+    for line in p.read_text(encoding='utf-8').splitlines():
         if not re.match(r'(?i)^\s*Host[=\s]',line):continue
         for name in shlex.split(re.sub(r'(?i)^\s*Host\s*=?\s*','',line),comments=True):
             if ALIAS.fullmatch(name) and not re.fullmatch(r'[.0-9]+',name):

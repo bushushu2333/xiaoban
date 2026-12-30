@@ -6,29 +6,29 @@ import hashlib
 import json
 import os
 import re
-import stat
 import tempfile
 import time
 from pathlib import Path
+
+from platform_compat import is_secure_entry
 
 ROOT = Path(__file__).resolve().parents[1] / 'data/codex-link'
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
 def secure(path, dir=False):
-    st = path.lstat()
-    return (stat.S_ISDIR(st.st_mode) if dir else stat.S_ISREG(st.st_mode)) and not st.st_mode & 0o077 and st.st_uid == os.getuid()
+    return is_secure_entry(path, directory=dir, mask=0o077)
 
 
 def read(path):
     if not path.exists() or not secure(path) or path.lstat().st_size > 12288:
         return {}
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 def save(path, data):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
+    with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', encoding='utf-8', delete=False) as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(f.name, path)
 

@@ -8,31 +8,24 @@ import sys
 import time
 from pathlib import Path
 
-os.umask(0o077)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_compat import IS_WIN, build_path, chmod_private, umask_private
+
+umask_private()
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
 LOGS = ROOT / 'logs'
 WORK = ROOT / 'work'
 LABEL = 'ai.ailebot.xiaoban'
+WIN_TASK = 'AilebotXiaoBan'
 
 
 def _python_bin():
-    venv_py = ROOT / 'venv/bin/python'
-    return str(venv_py) if venv_py.exists() else sys.executable
-
-
-def _env_path():
-    parts = [
-        '/opt/homebrew/bin',
-        '/usr/local/bin',
-        '/usr/bin',
-        '/bin',
-        '/usr/sbin',
-        '/sbin',
-        str(Path.home() / '.npm-global/bin'),
-        str(Path.home() / '.local/bin'),
-    ]
-    return ':'.join(dict.fromkeys(parts))
+    candidates = [ROOT / 'venv/Scripts/python.exe', ROOT / 'venv/bin/python'] if IS_WIN else [ROOT / 'venv/bin/python']
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return sys.executable
 
 
 def init_workspace():
@@ -41,12 +34,12 @@ def init_workspace():
     settings = ROOT / 'settings.json'
     if not settings.exists() and (ROOT / 'settings.example.json').exists():
         shutil.copy2(ROOT / 'settings.example.json', settings)
-        settings.chmod(0o600)
+        chmod_private(settings, 0o600)
         print(f'已生成配置模板: {settings}')
     env_file = DATA / '.env'
     if not env_file.exists() and (ROOT / '.env.example').exists():
         shutil.copy2(ROOT / '.env.example', env_file)
-        env_file.chmod(0o600)
+        chmod_private(env_file, 0o600)
         print(f'已生成环境变量模板: {env_file}')
     pin_file = DATA / 'feishu.pin'
     if not pin_file.exists():
@@ -59,7 +52,7 @@ def init_workspace():
             'aliases': ['ou_your_user_open_id'],
         }
         pin_file.write_text(json.dumps(sample, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        pin_file.chmod(0o600)
+        chmod_private(pin_file, 0o600)
         print(f'已生成飞书身份绑定模板: {pin_file}')
     print('初始化完成。请编辑 settings.json、data/.env 与 data/feishu.pin 后运行: python app/manage.py run')
 
@@ -87,7 +80,7 @@ def _write_mac_plist():
             HOME=str(Path.home()),
             LANG='zh_CN.UTF-8',
             TZ='Asia/Shanghai',
-            PATH=_env_path(),
+            PATH=build_path(),
         ),
         StandardOutPath='/dev/null',
         StandardErrorPath=str(LOGS / 'launch.err'),
@@ -114,7 +107,7 @@ WorkingDirectory={WORK}
 UMask=0077
 Environment=HOME={Path.home()}
 Environment=LANG=zh_CN.UTF-8
-Environment=PATH={_env_path()}
+Environment=PATH={build_path()}
 ExecStart={_python_bin()} -IB {ROOT / 'app/service.py'}
 Restart=always
 RestartSec=10
@@ -123,6 +116,21 @@ RestartSec=10
 WantedBy=default.target
 """
     path.write_text(unit, encoding='utf-8')
+    return path
+
+
+def _win_launcher_path():
+    return DATA / 'start-xiaoban.vbs'
+
+
+def _write_win_launcher():
+    py = _python_bin()
+    pyw = str(Path(py).with_name('pythonw.exe'))
+    exe = pyw if Path(pyw).exists() else py
+    cmd = f'"{exe}" -X utf8 -IB "{ROOT / "app/service.py"}"'
+    vbs = f'Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.CurrentDirectory = "{WORK}"\r\nWshShell.Run {json.dumps(cmd)}, 0, False\r\n'
+    path = _win_launcher_path()
+    path.write_text(vbs, encoding='utf-8')
     return path
 
 
@@ -140,6 +148,14 @@ def install_service():
             subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
             subprocess.run(['systemctl', '--user', 'enable', '--now', 'xiaoban.service'], check=False)
         print(f'已写入 systemd 用户服务: {unit}')
+    elif IS_WIN:
+        vbs = _write_win_launcher()
+        startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup'
+        if startup.is_dir():
+            shutil.copy2(vbs, startup / 'AilebotXiaoBan.vbs')
+            print(f'已安装 Windows 开机自启脚本: {startup / "AilebotXiaoBan.vbs"}')
+        subprocess.run(['wscript.exe', str(vbs)], check=False)
+        print('已在后台启动 Windows 小伴服务。')
     else:
         raise SystemExit('当前系统请直接使用前台运行模式: python app/manage.py run')
 
@@ -155,6 +171,11 @@ def uninstall_service():
             subprocess.run(['systemctl', '--user', 'disable', '--now', 'xiaoban.service'], check=False)
         _linux_unit_path().unlink(missing_ok=True)
         print('已卸载 systemd 用户服务。')
+    elif IS_WIN:
+        startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup/AilebotXiaoBan.vbs'
+        startup.unlink(missing_ok=True)
+        _win_launcher_path().unlink(missing_ok=True)
+        print('已移除 Windows 开机自启脚本（如需停止正在运行的进程请在任务管理器结束 pythonw）。')
     else:
         print('当前系统未安装系统守护服务。')
 
@@ -165,11 +186,13 @@ def _service_loaded():
     if sys.platform.startswith('linux') and shutil.which('systemctl'):
         r = subprocess.run(['systemctl', '--user', 'is-active', 'xiaoban.service'], capture_output=True)
         return r.returncode == 0
+    if IS_WIN:
+        startup = Path(os.environ.get('APPDATA', '')) / 'Microsoft/Windows/Start Menu/Programs/Startup/AilebotXiaoBan.vbs'
+        return startup.is_file()
     return False
 
 
 def status():
-    sys.path.insert(0, str(ROOT / 'app'))
     from ledger import Ledger
     import agy_client
 
@@ -187,7 +210,7 @@ def status():
 
 def run_foreground(preflight=False):
     init_workspace()
-    cmd = [_python_bin(), '-IB', str(ROOT / 'app/service.py')] + (['--preflight'] if preflight else [])
+    cmd = [_python_bin(), '-X', 'utf8', '-IB', str(ROOT / 'app/service.py')] + (['--preflight'] if preflight else [])
     raise SystemExit(subprocess.call(cmd, cwd=WORK))
 
 

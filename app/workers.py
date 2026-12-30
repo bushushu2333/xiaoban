@@ -10,6 +10,7 @@ from urllib.parse import unquote
 import alert_info as alerts, harness, watch, worker_cli as cli
 from privacy import scrub
 from artifacts import relative
+from platform_compat import IS_WIN, is_owned_by_me, kill_pid_tree, popen_group_kwargs
 
 HOME=Path.home()
 ROOT=Path(__file__).resolve().parents[1]
@@ -66,7 +67,7 @@ def _hooks(since):
     for p in HOOKS.glob('*.json'):
         try:
             st=p.lstat()
-            if p.is_symlink() or st.st_uid!=os.getuid() or st.st_mtime<since or st.st_size>16384:continue
+            if p.is_symlink() or not is_owned_by_me(st) or st.st_mtime<since or st.st_size>16384:continue
             e=json.loads(p.read_bytes())
             app=e.get('assistant')
             ts=datetime.fromisoformat(e['time'].replace('Z','+00:00')).timestamp()
@@ -221,7 +222,7 @@ def _target(provider,session_id,cwd,job):
         cwd=row['cwd']
     p=Path(cwd or default).expanduser()
     if p==default:p.mkdir(mode=0o700,exist_ok=True)
-    if not p.is_absolute() or not p.is_dir() or p.resolve()!=p or p.stat().st_uid!=os.getuid() or scrub(str(p))!=str(p):
+    if not p.is_absolute() or not p.is_dir() or p.resolve()!=p or not is_owned_by_me(p.stat()) or scrub(str(p))!=str(p):
         raise ValueError('项目路径不可用，未执行。')
     private=any(p.is_relative_to(base) and p!=base and not any(s.startswith('.') for s in p.relative_to(base).parts)
                 for base in (WORK, HOME/'.zcode/workspace'))
@@ -252,7 +253,11 @@ def _resolve_turn(r):
         if answer:return 'done',answer
 
 def _pidstamp(pid):
-    if not pid or os.getpgid(pid)!=pid:return ''
+    if not pid:return ''
+    if IS_WIN:
+        p=subprocess.run(['tasklist','/FI',f'PID eq {pid}','/FO','CSV','/NH'],capture_output=True,text=True,timeout=2)
+        return p.stdout.strip() if (not p.returncode and str(pid) in p.stdout) else ''
+    if os.getpgid(pid)!=pid:return ''
     p=subprocess.run(['/bin/ps','-o','uid=,lstart=,comm=','-p',str(pid)],capture_output=True,text=True,timeout=2,env={'LC_ALL':'C','PATH':'/usr/bin:/bin'})
     return p.stdout.strip() if not p.returncode else ''
 
@@ -273,7 +278,7 @@ def cancel(job_id):
         if withdraw(r['session_id'],r['turn_id'],r.get('nonce')):
             return dict(stopped=False,reason='已取回尚未送出的补充，没有停止原任务。')
     if r['status']=='running' and _alive(r):
-        os.killpg(r['pid'],signal.SIGTERM)
+        kill_pid_tree(r['pid'],force=False)
         return dict(stopped=True,reason='已向本次派出的本机进程发送终止信号。')
     return dict(stopped=False,reason='已禁止自动交付，未向无法确认归属的进程发送终止信号。')
 
@@ -358,8 +363,10 @@ async def _spawn(folder,r,plan,instruction,on_start):
         stream=folder/'stream'
         try:
             with stream.open('wb') as output:
-                p=await asyncio.create_subprocess_exec(*args,cwd=r['cwd'],env=env,stdin=asyncio.subprocess.PIPE,
-                    stdout=output,stderr=asyncio.subprocess.DEVNULL,start_new_session=True,pass_fds=fds)
+                kw=dict(cwd=r['cwd'],env=env,stdin=asyncio.subprocess.PIPE,
+                        stdout=output,stderr=asyncio.subprocess.DEVNULL,**popen_group_kwargs())
+                if fds and not IS_WIN:kw['pass_fds']=fds
+                p=await asyncio.create_subprocess_exec(*args,**kw)
         finally:
             for fd in fds:os.close(fd)
         try:stamp=_pidstamp(p.pid)

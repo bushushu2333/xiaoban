@@ -5,6 +5,7 @@ from pathlib import Path
 import json, hashlib, os, re, shlex, stat, sys, uuid
 import readonly, ssh_read, zz_self_chat, doc_read, task_board
 from privacy import scrub
+from platform_compat import is_owned_by_me, open_nofollow_ro
 
 SH=ZoneInfo('Asia/Shanghai')
 WORK=readonly.WORK
@@ -80,9 +81,9 @@ def _file_plan(a):
     old=b''
     if p.exists():
         st=p.lstat()
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>2*1024**2 or st.st_uid!=os.getuid():
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>2*1024**2 or not is_owned_by_me(st):
             raise ValueError('文件不属于可编辑的普通文本。')
-        with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+        with open_nofollow_ro(p) as f:
             if not os.path.samestat(st,os.fstat(f.fileno())):raise ValueError('目标发生变化。')
             old=f.read()
     action=a['action']

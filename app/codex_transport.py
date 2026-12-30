@@ -1,5 +1,4 @@
 """Codex steer only. Native live RPC first, otherwise the installed same-turn hook."""
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,22 +7,23 @@ import tempfile
 import time
 
 import codex_turn_note as note
+from platform_compat import IS_WIN, is_owned_by_me, is_private_mode, lock_file, open_lock_file
 
 CONTROL = Path.home()/'.codex/app-server-control/app-server-control.sock'
 ROOT = note.ROOT
 
 
 def endpoint():
-    # The macOS CLI shortens long socket names via a link in a private directory.
-    if not CONTROL.exists():
+    if IS_WIN or not CONTROL.exists():
         return None
-    if not note.secure(CONTROL.parent,True) or CONTROL.lstat().st_uid!=os.getuid():
+    if not note.secure(CONTROL.parent,True) or not is_owned_by_me(CONTROL.lstat()):
         raise PermissionError('控制目录归属异常。')
     target=CONTROL.resolve(strict=True)
-    if not (target.is_socket() and target.stat().st_uid==os.getuid() and
-            not target.stat().st_mode & 0o077 and note.secure(target.parent,True)):
+    if not (target.is_socket() and is_owned_by_me(target.stat()) and
+            is_private_mode(target.stat(), 0o077) and note.secure(target.parent,True)):
         raise PermissionError('控制端点未通过本机身份核验。')
-    if target.parent not in (CONTROL.parent.resolve(),Path(tempfile.gettempdir())/f'codex-daemon-{os.getuid()}',Path('/private/tmp')/f'codex-daemon-{os.getuid()}'):
+    uid = os.getuid()
+    if target.parent not in (CONTROL.parent.resolve(),Path(tempfile.gettempdir())/f'codex-daemon-{uid}',Path('/private/tmp')/f'codex-daemon-{uid}'):
         raise PermissionError('未知的套接字来源。')
     return target
 
@@ -90,8 +90,8 @@ def steer(sid, turn, message, source,nonce=''):
             return dict(ok=False,state='unknown',error='未取得匹配的原轮回执，不会改走别的途径重发。')
     if not note.secure(ROOT,True):
         return dict(ok=False,error='缺少可信的本机投递目录。')
-    with (ROOT/'turn-note.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with open_lock_file(ROOT/'turn-note.lock') as lock:
+        lock_file(lock, blocking=True)
         now = note.now()
         path = ROOT/('pending-'+key+'.json')
         if note.alive(note.read(path),now):
@@ -108,8 +108,8 @@ def withdraw(sid,turn,nonce):
     # The shared hooks directory belongs to the trusted, already-installed
     # native Codex callback. Withdraw only our exact unconsumed envelope.
     if not nonce or not note.secure(ROOT,True):return False
-    with (ROOT/'turn-note.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with open_lock_file(ROOT/'turn-note.lock') as lock:
+        lock_file(lock, blocking=True)
         path=ROOT/('pending-'+note.key(sid,turn)+'.json')
         if note.read(path).get('nonce')!=nonce:return False
         path.unlink()

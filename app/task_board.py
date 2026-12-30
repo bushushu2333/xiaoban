@@ -1,5 +1,4 @@
 """Read and safely update an optional local Markdown task board."""
-import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from platform_compat import is_owned_by_me, is_private_mode, lock_file, open_nofollow_ro
 from privacy import scrub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +57,7 @@ def location():
 def _owned(path, *, directory=False):
     st = path.lstat()
     valid = stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
-    if not valid or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+    if not valid or not is_owned_by_me(st, effective=True) or not is_private_mode(st, 0o022):
         raise ValueError('看板文件类型、归属或写权限异常，已停止构建。')
     return st
 
@@ -283,8 +283,8 @@ def write(a, today, root=None):
         _owned(index)
     if (root / '.sync-backups').exists():
         _owned(root / '.sync-backups', directory=True)
-    with os.fdopen(os.open(root / 'build.py', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as generator:
-        fcntl.flock(generator, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open_nofollow_ro(root / 'build.py') as generator:
+        lock_file(generator, blocking=False)
         if not os.path.samestat(expected, os.fstat(generator.fileno())):
             raise ValueError('构建文件发生变化，请重新核对。')
         code = generator.read()

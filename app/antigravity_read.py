@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from datetime import datetime
 from privacy import scrub
+from platform_compat import is_owned_by_me
 
 _UUID = re.compile(r'[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}', re.I)
 _DOCS = set('md html pdf pptx docx xlsx odt odp ods csv png jpg jpeg svg webp mov mp4 mp3 wav zip'.split())
@@ -53,7 +54,7 @@ def _artifacts(task):
                     f.is_symlink() or not f.is_file() or scrub(f.name)!=f.name):
                 continue
             st=f.stat()
-            if st.st_nlink!=1 or st.st_uid!=os.getuid() or scrub(str(f.relative_to(task)))!=str(f.relative_to(task)):continue
+            if st.st_nlink!=1 or not is_owned_by_me(st) or scrub(str(f.relative_to(task)))!=str(f.relative_to(task)):continue
             item=dict(name=scrub(str(f.relative_to(task)))[:200],size_bytes=st.st_size,
                       modified_at=datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec='seconds'))
             found.append((st.st_mtime_ns//1_000_000,item))
@@ -68,14 +69,14 @@ def _task(task):
             src=logs/name
             if src.is_symlink() or not src.is_file():continue
             st=src.stat()
-            if st.st_uid!=os.getuid() or st.st_nlink!=1:continue
+            if not is_owned_by_me(st) or st.st_nlink!=1:continue
             timestamps.append(st.st_mtime_ns//1_000_000)
             messages=list(_visible(src))
             if messages:break
     for src in task.glob('*.metadata.json'):
         if src.is_symlink() or not src.is_file():continue
         st=src.stat()
-        if st.st_uid!=os.getuid() or st.st_nlink!=1 or st.st_size>128_000:continue
+        if not is_owned_by_me(st) or st.st_nlink!=1 or st.st_size>128_000:continue
         try:meta=json.loads(src.read_bytes())
         except ValueError:continue
         if not isinstance(meta,dict) or meta.get('userFacing') is False:continue

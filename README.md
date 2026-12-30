@@ -2,7 +2,7 @@
 
 > 常驻个人设备或服务器的轻量级 AI 个人助理 & 多 Coding Agent 统一调度官。
 >
-> *Your always-on personal AI companion & coding-agent chief — unified across Feishu & WeChat, running cleanly on macOS, Linux, or any server.*
+> *Your always-on personal AI companion & coding-agent chief — unified across Feishu & WeChat, running natively on Windows, macOS, Linux, or any server.*
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **双端合一的私聊账本**：飞书（主聊 / 长文 / 文件交付）与微信（重要提醒，窗口失效自动回落飞书）共享同一份 SQLite 上下文、待办、记忆与投递回执。
 - **统一派单与监督多个 Coding Agent**：不只是聊天机器人，可直接向本机 **Codex、Claude Code、ZCode、Antigravity** 派发新任务、读取真实会话历史、中途纠偏（`control` / `revise`）、取消交付并自动验收回传产物。
-- **跨平台轻量单进程架构**：纯 Python `asyncio` + SQLite（WAL）单进程常驻，支持 **Linux 服务器（systemd / 前台 / Docker）、macOS（LaunchAgent / 前台）** 等多种部署方式，不绑定特定桌面硬件。
+- **跨平台轻量单进程架构**：纯 Python `asyncio` + SQLite（WAL）单进程常驻，支持 **Windows（原生 Python / 开机自启）、Linux 服务器（systemd / 前台 / Docker）、macOS（LaunchAgent / 前台）**，不绑定特定桌面硬件。
 - **多模型线路轮转与低成本调度**：支持 OpenAI 兼容 API（如 DeepSeek 等）与 Coding Plan 订阅线路轮转降级；后台日记与低打扰反思可独立配置线路，避免无节制消耗按量 API。
 - **克制、显式的安全与审批边界**：
   - 常规查询、记录待办、工作区内普通文本编辑、给本人发文件与常规编程派单免重复打扰；
@@ -38,21 +38,27 @@ WeChat (可选强提醒通道) ─┘         │
 
 ---
 
-## 快速开始（macOS / Linux / 服务器通用）
+## 快速开始（Windows / macOS / Linux 通用）
 
 ### 1. 准备 Python 环境（推荐 Python 3.11+）
 
 ```bash
 git clone https://github.com/bushushu2333/xiaoban.git
 cd xiaoban
-python3 -m venv venv
+python -m venv venv
+# macOS / Linux:
 ./venv/bin/pip install -r requirements.txt
+# Windows (PowerShell / CMD):
+.\venv\Scripts\pip install -r requirements.txt
 ```
 
 ### 2. 初始化配置
 
 ```bash
+# macOS / Linux:
 ./venv/bin/python app/manage.py init
+# Windows:
+.\venv\Scripts\python app/manage.py init
 ```
 
 该命令会自动创建 `data/`、`logs/`、`work/` 目录，并生成：
@@ -79,7 +85,7 @@ python3 -m venv venv
 ./venv/bin/python app/manage.py run
 ```
 
-- **安装为系统后台服务（自动识别 macOS LaunchAgent 或 Linux systemd --user）**：
+- **安装为系统后台服务（自动识别 Windows 开机自启 / macOS LaunchAgent / Linux systemd --user）**：
 
 ```bash
 ./venv/bin/python app/manage.py install-service

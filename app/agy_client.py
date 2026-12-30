@@ -1,12 +1,13 @@
 """Sidecar bridge for the installed Antigravity agentapi. No credential collection."""
 from pathlib import Path
-import asyncio, contextlib, fcntl, hashlib, http.client, json, os, re, secrets, sqlite3, subprocess, sys, tempfile, time
+import asyncio, contextlib, hashlib, http.client, json, os, re, secrets, sqlite3, subprocess, sys, tempfile, time
+from platform_compat import IS_WIN, is_owned_by_me, is_private_mode, lock_file, open_lock_file
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT/'data'
 RUNS = DATA/'runs'
 WORK = ROOT/'work/antigravity'
 BRAIN = Path.home()/'.gemini/antigravity/brain'
-AGENT = Path.home()/'.gemini/antigravity/bin/agentapi'
+AGENT = Path.home()/'.gemini/antigravity/bin'/('agentapi.exe' if IS_WIN else 'agentapi')
 BEAT = DATA/'agy-heartbeat'
 UUID = re.compile(r'[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}',re.I)
 WAIT = 150
@@ -22,7 +23,7 @@ def _write(path, doc):
 def ready():
     try:
         return (AGENT.is_file() and BEAT.is_file() and not BEAT.is_symlink() and
-                BEAT.stat().st_uid == os.geteuid() and 0 <= time.time()-BEAT.stat().st_mtime < 110)
+                is_owned_by_me(BEAT.stat(), effective=True) and 0 <= time.time()-BEAT.stat().st_mtime < 110)
     except OSError:
         return False
 
@@ -74,13 +75,14 @@ def _heartbeat():
 
 @contextlib.contextmanager
 def _lock(folder):
-    with os.fdopen(os.open(folder/'agy.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600),'w') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+    with open_lock_file(folder/'agy.lock') as stream:
+        lock_file(stream, blocking=True)
         yield
 
 def _load(folder):
     p=folder/'antigravity.json'
-    if p.is_symlink() or p.stat().st_uid!=os.getuid() or p.stat().st_mode&0o077:raise ValueError()
+    st=p.stat()
+    if p.is_symlink() or not is_owned_by_me(st) or not is_private_mode(st, 0o077):raise ValueError()
     return json.loads(p.read_bytes())
 
 def _end(folder,r,status,text):
@@ -97,7 +99,7 @@ def _logs(sid):
         p=BRAIN/sid/'.system_generated/logs'/name
         if p.resolve()!=p or not p.is_file():continue
         st=p.stat()
-        if st.st_nlink==1 and st.st_uid==os.geteuid():yield p
+        if st.st_nlink==1 and is_owned_by_me(st, effective=True):yield p
 
 def _response(r):
     """A receipt must match this exact request in a user step. Never use latest by date."""

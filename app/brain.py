@@ -13,12 +13,13 @@ from urllib.parse import urlsplit
 import httpx
 from dotenv import dotenv_values
 from plan_routes import CONFIG, get_plan, private_read
+from platform_compat import IS_WIN, build_path, kill_pid_tree, popen_group_kwargs
 from privacy import scrub
 from private_config import Stop
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
-PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:' + str(Path.home() / '.npm-global/bin') + ':' + str(Path.home() / '.local/bin')
+PATH = build_path()
 log = logging.getLogger('brain')
 
 DEFAULT_CONFIG = {
@@ -129,14 +130,53 @@ def clean(value):
 
 
 def _pi_bin():
+    if IS_WIN:
+        return ''
     found = shutil.which('pi', path=PATH)
-    return found or str(Path.home() / '.npm-global/bin/pi')
+    if found:
+        return found
+    cand = Path.home() / '.npm-global/bin/pi'
+    return str(cand) if cand.is_file() else ''
+
+
+async def _plan_direct_api(plan, system, text, tool, deep=False, schemas=None):
+    url = plan.get('openai_url') or plan['base_url']
+    msgs = [dict(role='system', content=system), dict(role='user', content=text)]
+    headers = {'Authorization': 'Bearer ' + plan['api_key']}
+    async with httpx.AsyncClient(timeout=60 if deep else 35, trust_env=False) as client:
+        for _ in range(16 if deep else 12):
+            body = dict(model=plan['model'], messages=msgs, max_tokens=4500 if deep else 1600)
+            if schemas:
+                body['tools'] = schemas
+            r = await client.post(url.rstrip('/') + '/chat/completions', json=body, headers=headers)
+            if r.status_code == 429:
+                raise Unavailable('429')
+            r.raise_for_status()
+            choice = r.json()['choices'][0]
+            if choice.get('finish_reason') == 'length':
+                raise Unavailable('length')
+            msg = choice['message']
+            if not msg.get('tool_calls') or not tool:
+                if not msg.get('content'):
+                    raise Unavailable()
+                return clean(msg['content'])
+            msgs.append(msg)
+            for x in msg['tool_calls']:
+                f = x['function']
+                raw_args = f.get('arguments') or '{}'
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                result = await tool(f['name'], parsed)
+                msgs.append(dict(role='tool', content=result, tool_call_id=x['id']))
+    raise Unavailable()
 
 
 async def pi(name, system, text, tool, deep=False, schemas=None):
     plan = get_plan(name)
     if schemas is None:
         from assistant import SCHEMAS as schemas
+    pi_exe = _pi_bin()
+    if not pi_exe:
+        return await _plan_direct_api(plan, system, text, tool, deep, schemas)
     tz = config().get('timezone', 'Asia/Shanghai')
     env = dict(
         HOME=str(Path.home()),
@@ -148,7 +188,7 @@ async def pi(name, system, text, tool, deep=False, schemas=None):
         XIAOBAN_PLAN=plan['api_key'],
     )
     argv = [
-        _pi_bin(),
+        pi_exe,
         '-p',
         '--offline',
         '--no-session',
@@ -256,10 +296,7 @@ async def pi(name, system, text, tool, deep=False, schemas=None):
             return await reader
     finally:
         if p.returncode is None:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill_pid_tree(p.pid, force=True)
         for t in tasks:
             t.cancel()
         if wr:
@@ -273,7 +310,7 @@ def route_pool(cfg, interactive):
     if interactive:
         return [*cfg.get('plans', []), *cfg.get('api', [])]
     # Subscription-backed background plans first; never mix interactive-only plans on a timer.
-    plans = [name for name in cfg.get('plans', []) if name in ('bigmodel-api', 'bigmodel-api-2')]
+    plans = [name for name in cfg.get('plans', []) if name == 'bigmodel-api' or str(name).startswith('bigmodel-api-')]
     if plans:
         return plans
     # When no subscription plans are configured, allow explicit background_api if provided.

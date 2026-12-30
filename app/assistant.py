@@ -47,7 +47,7 @@ class PA:
  def __init__(self,d):
     self.d=d;self.brain=Brain(lambda *a:d.audit('model',*a));self.jobs=set();self.live=set()
     self.queries=asyncio.Semaphore(4);self.pool=asyncio.Semaphore(3)
-    self.soul=(ROOT/'app/SOUL.md').read_text()
+    self.soul=(ROOT/'app/SOUL.md').read_text(encoding='utf-8')
     self.is_live=d.dbfile.resolve()==(DATA/'pa.db').resolve()
  def spawn(self,coro):
     t=asyncio.create_task(coro);self.live.add(t)

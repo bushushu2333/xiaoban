@@ -4,7 +4,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-import os, time, re, sys, json, fcntl, hashlib, shutil, tempfile, subprocess
+import os, time, re, sys, json, hashlib, shutil, tempfile, subprocess
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from privacy import scrub

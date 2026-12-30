@@ -8,15 +8,16 @@ except ImportError:
     _CA = str(Path(ssl.get_default_verify_paths().cafile or '/etc/ssl/cert.pem').resolve())
 from privacy import scrub
 from net_read import proxy_env,sandbox_network
+from platform_compat import IS_WIN, build_path, kill_pid_tree, popen_group_kwargs
 
 Z=Path(__file__).resolve().parents[1]
 WORK=Z/'work'
-PATH='/Library/Developer/CommandLineTools/usr/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
-GH=shutil.which('gh',path=PATH) or '/opt/homebrew/bin/gh'
+PATH=build_path('/Library/Developer/CommandLineTools/usr/bin')
+GH=shutil.which('gh',path=PATH) or 'gh'
 SSL_CERT=_CA
 ENV=dict(SSL_CERT_FILE=SSL_CERT,HOME=str(Path.home()),LANG='en_US.UTF-8',PATH=PATH,GIT_OPTIONAL_LOCKS='0',
-         GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',
-         PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',PAGER='cat',LC_ALL='en_US.UTF-8')
+         GIT_TERMINAL_PROMPT='0',GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='NUL' if IS_WIN else '/dev/null',
+         PYTHONDONTWRITEBYTECODE='1',PYTHONNOUSERSITE='1',PAGER='cat',LC_ALL='en_US.UTF-8',PYTHONUTF8='1')
 PROFILE=r'''(version 1)
 (deny default)
 (allow process-exec process-fork sysctl-read file-read*)
@@ -33,30 +34,52 @@ PROFILE=r'''(version 1)
 '''
 
 def _run(cmd,env,cwd,timeout=30,stdin=None):
-    # Bound the pipe and kill the process group so a background process can't outlive the read.
-    import selectors,time
+    # Bound the pipe and kill the process tree so a background process can't outlive the read.
+    import threading,time
     with tempfile.TemporaryFile() as data:
         if stdin:
-            data.write(stdin.encode()); data.seek(0)
+            data.write(stdin.encode('utf-8')); data.seek(0)
         p=subprocess.Popen(cmd,cwd=cwd,env=env,stdin=data,stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT,start_new_session=True)
+                           stderr=subprocess.STDOUT,**popen_group_kwargs())
         out=bytearray()
-        deadline=time.monotonic()+timeout
-        with selectors.DefaultSelector() as io:
-            io.register(p.stdout,selectors.EVENT_READ)
+        if IS_WIN:
+            def _drain():
+                try:
+                    while len(out)<1500000:
+                        buf=p.stdout.read(65536)
+                        if not buf:break
+                        out.extend(buf)
+                except OSError:pass
+            t=threading.Thread(target=_drain,daemon=True)
+            t.start()
             try:
-                while len(out)<1500000:
-                    if not io.select(max(0,deadline-time.monotonic())):break
-                    buf=os.read(p.stdout.fileno(),65536)
-                    if not buf:break
-                    out.extend(buf)
-                if len(out)<1500000:
-                    try:p.wait(timeout=max(.1,deadline-time.monotonic()))
+                t.join(timeout)
+                if not t.is_alive():
+                    try:p.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:pass
             finally:
-                try:os.killpg(p.pid,signal.SIGKILL)
-                except ProcessLookupError:pass
-                p.wait();p.stdout.close()
+                if p.poll() is None:
+                    kill_pid_tree(p.pid,force=True)
+                try:p.wait(timeout=1)
+                except subprocess.TimeoutExpired:pass
+                p.stdout.close()
+        else:
+            import selectors
+            deadline=time.monotonic()+timeout
+            with selectors.DefaultSelector() as io:
+                io.register(p.stdout,selectors.EVENT_READ)
+                try:
+                    while len(out)<1500000:
+                        if not io.select(max(0,deadline-time.monotonic())):break
+                        buf=os.read(p.stdout.fileno(),65536)
+                        if not buf:break
+                        out.extend(buf)
+                    if len(out)<1500000:
+                        try:p.wait(timeout=max(.1,deadline-time.monotonic()))
+                        except subprocess.TimeoutExpired:pass
+                finally:
+                    kill_pid_tree(p.pid,force=True)
+                    p.wait();p.stdout.close()
     body=scrub(out.decode('utf8','replace'))
     return dict(exit_code=p.returncode,output=body[:32000],truncated=len(body)>32000)
 
@@ -161,12 +184,20 @@ def run(args,python=False):
     with tempfile.TemporaryDirectory(prefix='xb-read-') as tmp:
         scratch=Path(tmp).resolve()
         proxies=proxy_env(text)
-        env=dict(ENV,**proxies,TMPDIR=str(scratch)+'/',TMPPREFIX=str(scratch/'zsh'),PATH=str(Path(sys.executable).parent)+':'+PATH)
-        (scratch/'git').symlink_to(Path(__file__).with_name('git-read'))
-        env['PATH']=str(scratch)+':'+env['PATH']
-        shell_cmd=([sys.executable,'-IB','-'] if python else
-                   (['/bin/zsh','-f','-o','POSIX_BUILTINS','-o','SH_WORD_SPLIT','-c',text]
-                    if Path('/bin/zsh').exists() else ['/bin/sh','-c',text]))
+        env=dict(ENV,**proxies,TMPDIR=str(scratch),TEMP=str(scratch),TMP=str(scratch),
+                 TMPPREFIX=str(scratch/'zsh'),PATH=str(Path(sys.executable).parent)+os.pathsep+PATH)
+        if not IS_WIN:
+            (scratch/'git').symlink_to(Path(__file__).with_name('git-read'))
+            env['PATH']=str(scratch)+os.pathsep+env['PATH']
+        if python:
+            shell_cmd=[sys.executable,'-X','utf8','-IB','-']
+        elif IS_WIN:
+            ps=shutil.which('powershell') or 'powershell.exe'
+            shell_cmd=[ps,'-NoProfile','-NonInteractive','-Command',text]
+        elif Path('/bin/zsh').exists():
+            shell_cmd=['/bin/zsh','-f','-o','POSIX_BUILTINS','-o','SH_WORD_SPLIT','-c',text]
+        else:
+            shell_cmd=['/bin/sh','-c',text]
         if sys.platform=='darwin' and Path('/usr/bin/sandbox-exec').exists():
             cmd=['/usr/bin/sandbox-exec','-D','SCRATCH='+str(scratch),'-D','BACKUP='+str(Z/'backup'),
                  '-D','OLD='+str(Z/'rollback'),'-D','DB='+str(Z/'data'),'-D','LOGS='+str(Z/'logs'),
