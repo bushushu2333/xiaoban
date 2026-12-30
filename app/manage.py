@@ -229,7 +229,7 @@ if __name__ == '__main__':
     elif op == 'bind-feishu':
         import bind_feishu
 
-        bind_feishu.main()
+        bind_feishu.main(sys.argv[2:])
     elif op == 'status':
         status()
     else:

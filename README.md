@@ -52,30 +52,18 @@ python -m venv venv
 .\venv\Scripts\pip install -r requirements.txt
 ```
 
-### 2. 初始化配置
+### 2. 一键扫码绑定飞书（自动建机器人 + 写配置 + 启动）
+
+无需手动去飞书开放平台填表、复制 App Secret 或配置长连接，直接运行一条命令并在飞书扫码即可全自动完成：
 
 ```bash
 # macOS / Linux:
-./venv/bin/python app/manage.py init
+./venv/bin/python app/manage.py bind-feishu --name 小伴
 # Windows:
-.\venv\Scripts\python app/manage.py init
+.\venv\Scripts\python app/manage.py bind-feishu --name 小伴
 ```
 
-该命令会自动创建 `data/`、`logs/`、`work/` 目录，并生成：
-- `settings.json`（从 `settings.example.json` 复制）：配置模型线路、日记时间、时区、可选看板路径等；
-- `data/.env`（权限 `0600`，从 `.env.example` 复制）：填写飞书应用凭据与模型 API Key；
-- `data/feishu.pin`（权限 `0600`）：绑定你的唯一飞书机器人与本人 `open_id`、私聊 `chat_id`，防止越权串话：
-
-```json
-{
-  "app": "cli_your_app_id",
-  "name": "小伴",
-  "bot": "ou_your_bot_open_id",
-  "user": "ou_your_user_open_id",
-  "dm": "oc_your_dm_chat_id",
-  "aliases": ["ou_your_user_open_id"]
-}
-```
+如需手动初始化或修改模型线路（如 DeepSeek / ZCode Coding Plan），可运行 `manage.py init` 后编辑 `settings.json` 与 `data/.env`。
 
 ### 3. 启动服务
 
