@@ -168,6 +168,9 @@ def install_service():
             subprocess.run(['systemctl', '--user', 'enable', '--now', 'xiaoban.service'], check=False)
         print(f'已写入 systemd 用户服务: {unit}')
     elif IS_WIN:
+        user = os.environ.get('USERNAME', '')
+        if user:
+            subprocess.run(['icacls', str(ROOT), '/grant', f'{user}:(OI)(CI)F', '/T', '/Q'], capture_output=True, check=False)
         exe = _win_pythonw_bin()
         svc = str(ROOT / 'app/service.py')
         setup = DATA / 'install-task.ps1'
