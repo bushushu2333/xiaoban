@@ -196,8 +196,15 @@ def run(args,python=False):
             shell_cmd=[sys.executable,'-X','utf8','-IB','-']
         elif IS_WIN:
             git_exe=shutil.which('git',path=PATH)
-            git_bash=(Path(git_exe).parents[1]/'usr/bin/bash.exe') if git_exe else None
-            if git_bash and git_bash.is_file():
+            git_bash=None
+            if git_exe:
+                groot=Path(git_exe).resolve().parents[1]
+                for rel in ('bin/bash.exe','usr/bin/bash.exe'):
+                    if (groot/rel).is_file():
+                        git_bash=groot/rel
+                        break
+            if git_bash:
+                env['PATH']=str(git_bash.parent)+os.pathsep+str(git_bash.parents[1]/'usr/bin')+os.pathsep+env['PATH']
                 shell_cmd=[str(git_bash),'--noprofile','--norc','-c',text]
             else:
                 shell_cmd=[os.environ.get('ComSpec') or 'cmd.exe','/d','/c',text]

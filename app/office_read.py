@@ -62,9 +62,16 @@ def _extract(b, ext, query, offset):
     if ext in {"docx", "xlsx", "pptx"}:
         raw = _office(b, ext)
     elif ext == "pdf":
-        raw = subprocess.run(["/opt/homebrew/bin/pdftotext", "-q", "-l", "60", "-", "-"],
-                             input=b, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=2.2, check=True).stdout.decode("utf8", "replace")
+        import shutil
+        pdftotext = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
+        if Path(pdftotext).is_file():
+            raw = subprocess.run([pdftotext, "-q", "-l", "60", "-", "-"],
+                                 input=b, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=2.2, check=True).stdout.decode("utf8", "replace")
+        else:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(b))
+            raw = "\n".join((page.extract_text() or "") for page in reader.pages[:60])
     else:
         if len(b) > 4*1024*1024 or b"\x00" in b:
             return _err("unsupported_text")

@@ -5,7 +5,7 @@ from pathlib import Path
 import json, hashlib, os, re, shlex, stat, sys, uuid
 import readonly, ssh_read, zz_self_chat, doc_read, task_board
 from privacy import scrub
-from platform_compat import is_owned_by_me, open_nofollow_ro
+from platform_compat import IS_WIN, find_bin, is_owned_by_me, open_nofollow_ro
 
 SH=ZoneInfo('Asia/Shanghai')
 WORK=readonly.WORK
@@ -141,9 +141,14 @@ def _curl(cmd,cwd):
     if not p.hostname or p.username is not None or not url.isprintable() or '\\' in url or _UNSAFE.search(unquote(p.path+'?'+p.query)):
         raise ValueError('只接受不含凭据、回调或操作入口的 HTTP(S) 查询。')
     suffix='zz-http-'+uuid.uuid4().hex
-    argv=['/usr/bin/curl','-q','--globoff','--proto','=http,https','--proto-redir','=http,https',
+    curl_bin=find_bin('curl', fallback='/usr/bin/curl')
+    argv=[curl_bin,'-q','--globoff','--proto','=http,https','--proto-redir','=http,https',
           '--max-redirs','4',*opts,'-w',suffix+'%{http_code}','--',url]
-    result=readonly.run(dict(command=" ".join("'=http,https'" if item=='=http,https' else shlex.quote(item) for item in argv),cwd=cwd))
+    if IS_WIN:
+        env=dict(readonly.ENV,**readonly.proxy_env(url))
+        result=readonly._run(argv,env,Path(cwd).expanduser().resolve() if cwd else WORK,30)
+    else:
+        result=readonly.run(dict(command=" ".join("'=http,https'" if item=='=http,https' else shlex.quote(item) for item in argv),cwd=cwd))
     body,mark,code=result['output'].rpartition(suffix)
     if mark and code.isdigit():
         result.update(output=body,status=int(code))
@@ -152,9 +157,12 @@ def _curl(cmd,cwd):
 
 def _local(a,owner_text):
     if a.get('path'):
-        cmd=shlex.join([sys.executable,'-IB',str(Path(__file__).with_name('office_read.py')),
-                        str(Path(a['path']).expanduser()),a.get('query',''),str(max(0,a.get('offset',0)))])
-        result=readonly.run({'command':cmd,'cwd':a.get('cwd')})
+        argv=[sys.executable,'-X','utf8','-IB',str(Path(__file__).with_name('office_read.py')),
+              str(Path(a['path']).expanduser()),a.get('query',''),str(max(0,a.get('offset',0)))]
+        if IS_WIN:
+            result=readonly._run(argv,readonly.ENV,Path(a.get('cwd')).expanduser().resolve() if a.get('cwd') else WORK,30)
+        else:
+            result=readonly.run({'command':shlex.join(argv),'cwd':a.get('cwd')})
         if result['exit_code']:return {'error':'没有读到可用正文。请核对路径、文件类型与访问权限。'}
         return json.loads(result['output'])
     cmd=a.get('command','').strip()
@@ -192,7 +200,7 @@ def call(name,args,approved=False,owner_text=''):
             else:task_board.atomic(p,new)
         return dict(path=str(p),action=args['action'],written=0 if args['action']=='delete' else len(new))
     if name=='server_change':
-        cmd=['/usr/bin/ssh','-nT',*['-o'+opt for opt in ssh_read.OPTIONS],'--',args['host'],args['command']]
+        cmd=[find_bin('ssh', fallback='/usr/bin/ssh'),'-nT',*['-o'+opt for opt in ssh_read.OPTIONS],'--',args['host'],args['command']]
         result=readonly._run(cmd,readonly.ENV,WORK,90)
         result['output']=ssh_read.redact(result['output'])[:6000]
         return result
