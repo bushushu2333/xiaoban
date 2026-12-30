@@ -1,5 +1,5 @@
 """Local loopback service and optional host proxy checks."""
-import http.server, tempfile, threading, unittest, sys, secrets
+import http.server, os, shutil, tempfile, threading, unittest, sys, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
@@ -27,22 +27,30 @@ class ReadNetwork(unittest.TestCase):
             try:
                 r=kit.call('local_read',dict(command=f'curl -fsS -m 8 {url}'))
                 self.assertEqual((r['status'],r['output'].encode()),(200,nonce))
-                r=kit.call('local_read',dict(command=f'curl -q -sSf {url} | head -c 20'))
-                self.assertEqual(r['output'].encode(),nonce)
+                if os.name!='nt' or shutil.which('head'):
+                    r=kit.call('local_read',dict(command=f'curl -q -sSf {url} | head -c 20'))
+                    self.assertEqual(r['output'].encode(),nonce)
+                    expected_calls=3
+                else:
+                    expected_calls=2
                 code=f'import urllib.request as u\nport={port}\nprint(u.urlopen(f"http://127.0.0.1:{{port}}/check",timeout=8).read().decode())'
                 r=kit.call('local_read',dict(code=code))
                 self.assertEqual(r['output'].strip().encode(),nonce)
                 for a in (dict(command=f'curl -X POST {url}'),dict(code=f'import requests; requests.post("{url}")')):
                     with self.assertRaises(ValueError):kit.call('local_read',a)
-                self.assertEqual(calls,[('GET','/check')]*3)
+                self.assertEqual(calls,[('GET','/check')]*expected_calls)
             finally:
                 server.shutdown(); t.join()
     def test_mac_proxy(self):
         p=net_read.proxy_env()
-        if 'https_proxy' not in p:self.skipTest('no local HTTPS proxy enabled on this Mac')
+        if 'https_proxy' not in p:self.skipTest('no local HTTPS proxy enabled on this host')
         self.assertNotEqual(p['no_proxy'],'*')
-        r=readonly.run(dict(command='curl -q -sSf -m 12 -o /dev/null -w "%{remote_port} %{http_code}" https://example.com'))
-        self.assertEqual(r['output'],str(urlsplit(p['https_proxy']).port)+' 200')
+        if os.name=='nt':
+            cmd='curl -q -sSf -m 12 -o NUL -w "%%{remote_port} %%{http_code}" https://example.com'
+        else:
+            cmd='curl -q -sSf -m 12 -o /dev/null -w "%{remote_port} %{http_code}" https://example.com'
+        r=readonly.run(dict(command=cmd))
+        self.assertEqual(r['output'].strip().strip('"'),str(urlsplit(p['https_proxy']).port)+' 200')
     def test_process_scope(self):
         if not (sys.platform == 'darwin' and Path('/usr/bin/sandbox-exec').exists()):
             self.skipTest('macOS sandbox-exec not present')
