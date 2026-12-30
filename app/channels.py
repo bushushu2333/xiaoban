@@ -383,6 +383,13 @@ async def _wx_loop(on_message,health,since):
         while True:
             delay = 0
             try:
+                if not _env().get('WEIXIN_ACCOUNT_ID'):
+                    status, delay = '未配置', 60
+                    if status != last:
+                        await health('weixin', status)
+                        last = status
+                    await asyncio.sleep(delay)
+                    continue
                 account, owner, token, context, sync = _wx()
                 buf = json.loads(private_read(sync))['get_updates_buf'] if sync.exists() else ''
                 r = await client.post(WX+'/ilink/bot/getupdates',**_wx_request(token,{'get_updates_buf':buf}),

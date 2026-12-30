@@ -154,7 +154,23 @@ def install_service():
         if startup.is_dir():
             shutil.copy2(vbs, startup / 'AilebotXiaoBan.vbs')
             print(f'已安装 Windows 开机自启脚本: {startup / "AilebotXiaoBan.vbs"}')
-        subprocess.run(['wscript.exe', str(vbs)], check=False)
+        py = _python_bin()
+        pyw = str(Path(py).with_name('pythonw.exe'))
+        exe = pyw if Path(pyw).exists() else py
+        flags = (
+            getattr(subprocess, 'DETACHED_PROCESS', 0)
+            | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+            | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        subprocess.Popen(
+            [exe, '-X', 'utf8', '-IB', str(ROOT / 'app/service.py')],
+            cwd=WORK,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
         print('已在后台启动 Windows 小伴服务。')
     else:
         raise SystemExit('当前系统请直接使用前台运行模式: python app/manage.py run')
