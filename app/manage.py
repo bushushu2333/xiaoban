@@ -226,7 +226,11 @@ if __name__ == '__main__':
         install_service()
     elif op == 'uninstall-service':
         uninstall_service()
+    elif op == 'bind-feishu':
+        import bind_feishu
+
+        bind_feishu.main()
     elif op == 'status':
         status()
     else:
-        raise SystemExit('用法: manage.py init | run | preflight | status | install-service | uninstall-service')
+        raise SystemExit('用法: manage.py init | bind-feishu | run | preflight | status | install-service | uninstall-service')
