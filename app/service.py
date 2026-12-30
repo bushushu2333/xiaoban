@@ -2,12 +2,20 @@
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+_venv_site = Path(__file__).resolve().parents[1] / 'venv/Lib/site-packages'
+if _venv_site.is_dir():
+    sys.path.insert(1, str(_venv_site))
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 from platform_compat import lock_file, open_lock_file, umask_private
 
 umask_private()

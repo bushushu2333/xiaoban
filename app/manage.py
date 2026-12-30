@@ -119,6 +119,15 @@ WantedBy=default.target
     return path
 
 
+def _win_pythonw_bin():
+    base_pyw = Path(sys.base_prefix) / 'pythonw.exe'
+    if base_pyw.is_file():
+        return str(base_pyw)
+    py = Path(_python_bin())
+    pyw = py.with_name('pythonw.exe')
+    return str(pyw) if pyw.is_file() else str(py)
+
+
 def _win_script_path():
     base = Path(os.environ.get('LOCALAPPDATA') or DATA) / 'AilebotXiaoBan'
     base.mkdir(parents=True, exist_ok=True)
@@ -159,15 +168,15 @@ def install_service():
             subprocess.run(['systemctl', '--user', 'enable', '--now', 'xiaoban.service'], check=False)
         print(f'已写入 systemd 用户服务: {unit}')
     elif IS_WIN:
-        ps1 = _write_win_launcher()
+        exe = _win_pythonw_bin()
+        svc = str(ROOT / 'app/service.py')
         setup = DATA / 'install-task.ps1'
         setup.write_text(
             "$ErrorActionPreference = 'Stop'\r\n"
             "$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited\r\n"
             "$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew "
             "-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries\r\n"
-            f"$taskArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{ps1}\"'\r\n"
-            f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $taskArgs -WorkingDirectory '{ROOT}'\r\n"
+            f"$action = New-ScheduledTaskAction -Execute '{exe}' -Argument '-X utf8 -B \"{svc}\"' -WorkingDirectory '{WORK}'\r\n"
             "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\r\n"
             f"Register-ScheduledTask -TaskName '{WIN_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null\r\n"
             f"Start-ScheduledTask -TaskName '{WIN_TASK}'\r\n",
