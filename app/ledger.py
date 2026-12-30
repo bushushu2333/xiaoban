@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
 import agenda,artifacts
-from brain import clean,dump,ROOT,DATA
+from brain import clean,dump,ROOT,DATA,owner_title
 SH=ZoneInfo('Asia/Shanghai')
 def now():return datetime.now(SH)
 def fmt(ts):return datetime.fromtimestamp(ts,SH).strftime('%m-%d %H:%M')
@@ -143,7 +143,7 @@ class Ledger:
     self.sql('update messages set status=?,due=? where id=?',state,time.time()+min(300,2**attempt*3),key)
     if state in ('failed','unknown'):
         if r['ticket']:self.sql("update jobs set state='delivery_check' where id=? and version=?",r['ticket'],r['version'])
-        if r['file']:self.queue('failed/'+key,'主人，'+Path(r['file']).name+' 暂时没拿到发送回执，文件已保留，我会等核实后再发。')
+        if r['file']:self.queue('failed/'+key,f'{owner_title()}，'+Path(r['file']).name+' 暂时没拿到发送回执，文件已保留，我会等核实后再发。')
         elif r['platform']=='weixin':self.queue('unknown/'+key,'微信没拿到回执，改在这里告诉主人～\n'+r['text'])
  async def deliver(self,r):
     import channels
@@ -155,7 +155,7 @@ class Ledger:
         except Exception:
             self.sql("update messages set status='failed' where id=?",key)
             if r['ticket']:self.mark(r['ticket'],'delivery_check')
-            self.queue('filefail/'+key,'主人，附件在发送前发生了变化，已经暂停交付。');return
+            self.queue('filefail/'+key,f'{owner_title()}，附件在发送前发生了变化，已经暂停交付。');return
     if not self.ready(key):return
     self.sql("update messages set status='sending',attempts=attempts+1,last_try=? where id=?",time.time(),key)
     try:

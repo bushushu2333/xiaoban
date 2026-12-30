@@ -10,10 +10,25 @@ from platform_compat import IS_WIN, build_path, find_bin
 
 HOME=Path.home()
 _PATH=build_path()
+def _find_zcode():
+    if os.environ.get('XIAOBAN_ZCODE_BIN'):
+        return os.environ['XIAOBAN_ZCODE_BIN']
+    if IS_WIN:
+        candidates = [
+            Path(r'C:\Program Files\ZCode\resources\glm\zcode.cjs'),
+            Path(r'C:\Program Files (x86)\ZCode\resources\glm\zcode.cjs'),
+            HOME / 'AppData/Local/Programs/ZCode/resources/glm/zcode.cjs',
+        ]
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        return str(candidates[0])
+    return '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs'
+
+
 CODEX=(os.environ.get('XIAOBAN_CODEX_BIN')
        or find_bin('codex', fallback='/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'))
-ZCODE=(os.environ.get('XIAOBAN_ZCODE_BIN')
-       or '/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs')
+ZCODE=_find_zcode()
 CLAUDE=(os.environ.get('XIAOBAN_CLAUDE_BIN')
         or find_bin('claude', fallback=str(HOME/'.local/bin/claude')))
 NODE=find_bin('node', fallback='/usr/local/bin/node')
@@ -94,8 +109,8 @@ def command(provider,sid,cwd,instruction,plan_name,tmp):
         # Claude Code on macOS requires this per-process switch to reach loopback,
         # even for an allowed host. Leave it off unless the order names loopback.
         local=bool(domains.intersection({'127.0.0.1','localhost','::1'}))
-        sandbox=dict(enabled=True,failIfUnavailable=True,autoAllowBashIfSandboxed=True,
-                     allowUnsandboxedCommands=False,network=dict(allowedDomains=sorted(domains),allowLocalBinding=local),
+        sandbox=dict(enabled=not IS_WIN,failIfUnavailable=not IS_WIN,autoAllowBashIfSandboxed=True,
+                     allowUnsandboxedCommands=IS_WIN,network=dict(allowedDomains=sorted(domains),allowLocalBinding=local),
                      filesystem=dict(denyRead=sensitive,
                                      denyWrite=['./.git','./.claude','./.codex']))
         args=[CLAUDE,'-p','--verbose','--output-format','stream-json','--model',plan['model'],
@@ -124,12 +139,14 @@ def command(provider,sid,cwd,instruction,plan_name,tmp):
         view=Path(tmp)/'auth.json'
         with os.fdopen(os.open(view,os.O_WRONLY|os.O_EXCL|os.O_CREAT,0o600),'w') as f:json.dump(doc,f)
         env['ZCODE_PERSONAL_PROVIDER_CONFIG_FILE']=str(view)
-        env['SHELL']=str(Path(__file__).with_name('xb-bash'))
-        if not os.access(env['SHELL'],os.X_OK):raise ValueError('未找到可用的项目 Bash。')
+        if not IS_WIN:
+            env['SHELL']=str(Path(__file__).with_name('xb-bash'))
+            if not os.access(env['SHELL'],os.X_OK):raise ValueError('未找到可用的项目 Bash。')
         prompt+='\n只读主机诊断请单独运行 Bash 命令 ssh <已配置别名> "<只读命令>"，按实际问题改命令，禁止远程修改。'
         env['ZZ_WORKSPACE']=str(cwd)
-        env['TMPDIR']=str(Path(tmp)/'scratch')
-        Path(env['TMPDIR']).mkdir(mode=0o700)
+        scratch=Path(tmp)/'scratch'
+        scratch.mkdir(mode=0o700,exist_ok=True)
+        env['TMPDIR']=env['TEMP']=env['TMP']=str(scratch)
         return [NODE,ZCODE,'--mode','guarded',
                 '--disallowed-tools','Browser,PowerShell,Agent,ReplyToChannel',
                 '--output-format','stream-json',*(['--resume',sid] if sid else []),'--prompt='+prompt],env,'',()

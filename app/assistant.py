@@ -3,7 +3,7 @@ import asyncio, re, time, logging, json,uuid
 from datetime import timedelta
 from pathlib import Path
 import agenda,kit,channels
-from brain import Brain,ROOT,DATA,dump,clean,EndTurn,Unavailable
+from brain import Brain,ROOT,DATA,dump,clean,EndTurn,Unavailable,owner_title,assistant_name
 from ledger import now,fmt,short,digest,ident
 log=logging.getLogger('assistant')
 def tool(name,desc,fields='',required=''):
@@ -33,7 +33,7 @@ READ={'history','recall','harness_read','harness_list','orders','local_read','we
 SCHEMAS=BASE+kit.SCHEMAS
 NAMES={s['function']['name']:s['function']['parameters'] for s in SCHEMAS}
 def pack(r):
-    return dict(时间=fmt(r['ts']),端='飞书' if r['platform']=='feishu' else '微信',发言='主人' if r['role']=='user' else '小伴',消息=r['text'][:550])
+    return dict(时间=fmt(r['ts']),端='飞书' if r['platform']=='feishu' else '微信',发言=owner_title() if r['role']=='user' else assistant_name(),消息=r['text'][:550])
 def args_ok(name,a):
     if name not in NAMES or not isinstance(a,dict):raise ValueError('没有此工具')
     spec=NAMES[name]
@@ -110,7 +110,7 @@ class PA:
         import traceback
         self.d.audit('failure','answer',0,type(e).__name__)
         log.error('answer %s %s',type(e).__name__,[(Path(f.filename).name,f.lineno) for f in traceback.extract_tb(e.__traceback__)[-5:]])
-        self.send_reply(r,'主人，这次没拿到可靠的回复。我保留了你的原话，没有重复执行。')
+        self.send_reply(r,f'{owner_title()}，这次没拿到可靠的回复。我保留了你的原话，没有重复执行。')
     finally:
         stop.set()
         d.sql("update messages set status='processed' where id=?",key)
@@ -171,7 +171,7 @@ class PA:
                 async with asyncio.timeout(22):
                     result=await self.brain.chat(self.soul+'\n根据已有证据直接用两三句回答。工具已关闭。列出具体进展与仍缺的证据，不得虚构操作。',brief,[],action)
             except (TimeoutError,Unavailable,EndTurn):
-                result='主人，关于「'+short(r['text'],42)+'」，我核对了 '+str(len(evidence))+' 处，最后整理结果时没接通模型。没有再派单。'
+                result=f'{owner_title()}，关于「'+short(r['text'],42)+'」，我核对了 '+str(len(evidence))+' 处，最后整理结果时没接通模型。没有再派单。'
         else:raise
     if background:return result
     if receipts:
@@ -271,7 +271,7 @@ class PA:
     if name=='remember':
         fact=short(a['fact'],350)
         if not fact:raise ValueError()
-        d.fact('偏好',fact,key);return self.send_reply(r,'记住啦，主人 🐾\n'+fact)
+        d.fact('偏好',fact,key);return self.send_reply(r,f'记住啦，{owner_title()} ✨\n'+fact)
     if name=='owner_file':
         path=Path(a['path']).expanduser()
         if not path.is_absolute():path=ROOT/'work'/path
@@ -293,7 +293,7 @@ class PA:
         with d.transaction():
             if name=='harness_dispatch' and old:d.supersede(old['id'],'superseded')
             i=d.create('research' if name=='background' else 'harness',p,key,a['title'],a)
-        if name=='background':self.send_reply(r,'主人，我去查「'+short(a['title'],50)+'」，查好发到飞书。')
+        if name=='background':self.send_reply(r,f'{owner_title()}，我去查「'+short(a['title'],50)+'」，查好发到飞书。')
         self.start(i);return
     if name=='board_agenda':
         import task_board
@@ -309,7 +309,7 @@ class PA:
                     return
         with d.transaction():
             i=d.create('approval',p,key,risk[:80],payload,'waiting_approval')
-            d.queue('approval/'+i,f'主人，这一步要你拍板 🐾\n{risk}\n回复「批准 {i}」或「拒绝 {i}」。',p)
+            d.queue('approval/'+i,f'{owner_title()}，这一步要你拍板 ✨\n{risk}\n回复「批准 {i}」或「拒绝 {i}」。',p)
         return
     i=d.create('edit',p,key,name,payload,'executing')
     await self.perform(i,r)
@@ -322,12 +322,12 @@ class PA:
  async def approval(self,r,verb,i):
     d=self.d
     rows=d.rows("select * from jobs where state='waiting_approval' and (? is null or id=?)",i,i)
-    if not i and not self.direct_vote(r):return self.send_reply(r,'主人，请带上对应编号回复，避免批错。'+''.join(f"\n{j['id']} · {j['title']}" for j in rows[:5]))
+    if not i and not self.direct_vote(r):return self.send_reply(r,f'{owner_title()}，请带上对应编号回复，避免批错。'+''.join(f"\n{j['id']} · {j['title']}" for j in rows[:5]))
     if len(rows)!=1:
-        return self.send_reply(r,'主人，没有唯一匹配的待确认项。'+''.join(f"\n{j['id']} · {j['title']}" for j in rows[:5]))
+        return self.send_reply(r,f'{owner_title()}，没有唯一匹配的待确认项。'+''.join(f"\n{j['id']} · {j['title']}" for j in rows[:5]))
     j=rows[0];i=j['id']
     if verb in ('拒绝','不同意','取消确认'):
-        d.mark(i,'rejected');return self.send_reply(r,'已经停下啦，主人。'+j['title'][:60])
+        d.mark(i,'rejected');return self.send_reply(r,f'已经停下啦，{owner_title()}。'+j['title'][:60])
     if not d.sql("update jobs set state='executing' where id=? and state='waiting_approval'",i).rowcount:return
     await self.perform(i,r)
  async def perform(self,i,r):
@@ -342,7 +342,7 @@ class PA:
     except Exception as e:
         reason=short(str(e),180) if a['name']=='external_send' and type(e) in (ValueError,PermissionError) else ''
         d.mark(i,'needs_review',reason or type(e).__name__)
-        self.send_reply(r,'主人，'+(reason or '这一步没有拿到成功回执。')+'已停止，不会自动重试。\n'+j['title'])
+        self.send_reply(r,f'{owner_title()}，'+(reason or '这一步没有拿到成功回执。')+'已停止，不会自动重试。\n'+j['title'])
  def start(self,i):
     if i in self.jobs:return
     self.jobs.add(i)
@@ -358,7 +358,7 @@ class PA:
         if j['kind']=='research' or not (DATA/'runs'/i/'receipt.json').exists():
             d.mark(i,'queued');self.start(i)
         else:d.mark(i,'running',sid=j['sid'])
-        return self.send_reply(r,'恢复跟踪啦，主人。'+j['title'])
+        return self.send_reply(r,f'恢复跟踪啦，{owner_title()}。'+j['title'])
     if act=='revise':
         if not a.get('instruction'):raise ValueError('还缺少具体修改要求。')
         if j['kind']=='harness' and not j['sid']:raise ValueError('会话尚未启动，暂不重复派单。')
@@ -404,7 +404,7 @@ class PA:
                     receipt=await asyncio.to_thread(workers.recover,i)
                     if not self.current(j):return
                     status='原轮钩子已递出补充，等执行反馈' if receipt.get('steer') else '续跑已启动'
-                d.queue(i+'/started',f"主人，{j['title']} · {a['provider']} {status} 🐾\n会话 {sid}\n跟踪单 {i}",j['platform'])
+                d.queue(i+'/started',f"{owner_title()}，{j['title']} · {a['provider']} {status} ✨\n会话 {sid}\n跟踪单 {i}",j['platform'])
             msg=a['instruction']
             if a.get('files'):msg+='\n请交付约定的工作区内文件 '+dump(a['files'])
             if a.get('send_files'):msg+='\n请在最后列出实际产物的文件名，由我负责交付给主人。'
@@ -414,7 +414,7 @@ class PA:
         d.audit('job',i,0,type(e).__name__)
         if self.current(j):
             d.mark(i,'needs_review')
-            d.queue(i+'/issue','主人，'+j['title']+' 的执行回执暂时核不清，已停下，没重复派单。',self.priority())
+            d.queue(i+'/issue',f'{owner_title()}，'+j['title']+' 的执行回执暂时核不清，已停下，没重复派单。',self.priority())
     finally:self.jobs.discard(i)
  async def complete(self,j,result):
     if not self.current(j):return
@@ -427,12 +427,12 @@ class PA:
     if status=='response':
         with d.transaction():
             d.mark(i,'response',answer,sid)
-            d.queue(i+'/reported','主人，'+j['title']+' 有回复，还未核实完成。\n'+short(answer,450),j['platform'])
+            d.queue(i+'/reported',f'{owner_title()}，'+j['title']+' 有回复，还未核实完成。\n'+short(answer,450),j['platform'])
         return
     if status!='done':
         with d.transaction():
             d.mark(i,status,answer,sid)
-            d.queue(i+'/blocked','主人，'+j['title']+' 没能完成。\n'+short(answer,260),self.priority())
+            d.queue(i+'/blocked',f'{owner_title()}，'+j['title']+' 没能完成。\n'+short(answer,260),self.priority())
         return
     files=[];error=''
     names=a.get('files') or result.get('files') or []
@@ -445,7 +445,7 @@ class PA:
     if not self.current(j):return
     if error:
         d.mark(i,'blocked',answer,sid)
-        d.queue(i+'/check','主人，'+j['title']+' 已有回复。'+error,self.priority());return
+        d.queue(i+'/check',f'{owner_title()}，'+j['title']+' 已有回复。'+error,self.priority());return
     with d.transaction():
         d.mark(i,'delivering',answer,sid)
         v=j['version']
@@ -454,7 +454,7 @@ class PA:
         summary=short(re.sub(r'\[([^\]]+)\]\([^)]+\)',r'\1',answer),400)
         summary=summary.replace(result.get('cwd','')+'/' if result.get('cwd') else '\x00','')
         header='附件已发到这里啦 🐾' if files else '有结果啦 🐾'
-        d.queue(f'{i}/{v}/end',f"主人，{j['title']} · {header}\n{summary}",ticket=i,ver=v)
+        d.queue(f'{i}/{v}/end',f"{owner_title()}，{j['title']} · {header}\n{summary}",ticket=i,ver=v)
  async def resume(self):
     import workers
     d=self.d
@@ -476,7 +476,7 @@ class PA:
     await d.reconcile()
     for j in d.rows("select * from jobs where state='executing'"):
         d.mark(j['id'],'needs_review')
-        d.queue(j['id']+'/unclear','主人，重启时这一步的结果待核实，未重复执行。\n'+j['title'])
+        d.queue(j['id']+'/unclear',f'{owner_title()}，重启时这一步的结果待核实，未重复执行。\n'+j['title'])
     for r in d.rows("select * from messages where status in ('received','processing') order by ts"):
         if d.row("select 1 from messages where id=?",str(uuid.uuid5(uuid.NAMESPACE_URL,'xiaoban/reply/'+r['id']+'/0'))):
             d.sql("update messages set status='processed' where id=?",r['id']);continue
@@ -488,7 +488,7 @@ class PA:
         if d.row('select 1 from jobs where ref=?',r['id']):
             d.sql("update messages set status='processed' where id=?",r['id']);continue
         if r['status']=='processing' and d.row("select 1 from audit where kind='mutating' and name=?",r['id']):
-            self.send_reply(r,'主人，重启前这步的执行状态待核对，我没重复操作。')
+            self.send_reply(r,f'{owner_title()}，重启前这步的执行状态待核对，我没重复操作。')
             d.sql("update messages set status='processed' where id=?",r['id']);continue
         d.sql("update messages set status='received' where id=?",r['id'])
         self.spawn(self.answer(r['id']))

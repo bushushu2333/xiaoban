@@ -139,13 +139,23 @@ def _pi_bin():
     return str(cand) if cand.is_file() else ''
 
 
+def owner_title():
+    return str(config().get('owner_title') or '主人').strip() or '主人'
+
+
+def assistant_name():
+    return str(config().get('assistant_name') or '小伴').strip() or '小伴'
+
+
 async def _plan_direct_api(plan, system, text, tool, deep=False, schemas=None):
     url = plan.get('openai_url') or plan['base_url']
     msgs = [dict(role='system', content=system), dict(role='user', content=text)]
     headers = {'Authorization': 'Bearer ' + plan['api_key']}
-    async with httpx.AsyncClient(timeout=60 if deep else 35, trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=90 if deep else 45, trust_env=False) as client:
         for _ in range(16 if deep else 12):
-            body = dict(model=plan['model'], messages=msgs, max_tokens=4500 if deep else 1600)
+            body = dict(model=plan['model'], messages=msgs, max_tokens=8192 if deep else 4096)
+            if 'bigmodel.cn' in url:
+                body['thinking'] = dict(type='enabled' if deep else 'disabled')
             if schemas:
                 body['tools'] = schemas
             r = await client.post(url.rstrip('/') + '/chat/completions', json=body, headers=headers)
@@ -153,9 +163,9 @@ async def _plan_direct_api(plan, system, text, tool, deep=False, schemas=None):
                 raise Unavailable('429')
             r.raise_for_status()
             choice = r.json()['choices'][0]
-            if choice.get('finish_reason') == 'length':
-                raise Unavailable('length')
             msg = choice['message']
+            if choice.get('finish_reason') == 'length' and not (msg.get('content') or msg.get('tool_calls')):
+                raise Unavailable('length')
             if not msg.get('tool_calls') or not tool:
                 if not msg.get('content'):
                     raise Unavailable()
