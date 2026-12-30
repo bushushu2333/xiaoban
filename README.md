@@ -10,8 +10,9 @@
 
 - **双端合一的私聊账本**：飞书（主聊 / 长文 / 文件交付）与微信（重要提醒，窗口失效自动回落飞书）共享同一份 SQLite 上下文、待办、记忆与投递回执。
 - **统一派单与监督多个 Coding Agent**：不只是聊天机器人，可直接向本机 **Codex、Claude Code、ZCode、Antigravity** 派发新任务、读取真实会话历史、中途纠偏（`control` / `revise`）、取消交付并自动验收回传产物。
-- **跨平台轻量单进程架构**：纯 Python `asyncio` + SQLite（WAL）单进程常驻，支持 **Windows（原生 Python / 开机自启）、Linux 服务器（systemd / 前台 / Docker）、macOS（LaunchAgent / 前台）**，不绑定特定桌面硬件。
-- **多模型线路轮转与低成本调度**：支持 OpenAI 兼容 API（如 DeepSeek 等）与 Coding Plan 订阅线路轮转降级；后台日记与低打扰反思可独立配置线路，避免无节制消耗按量 API。
+- **飞书一键扫码开箱即用**：内置飞书官方 `PersonalAgent` 一键扫码注册（`manage.py bind-feishu`），扫码自动建机器人、开长连接、写配置并拉起后台常驻，无需手动去开放平台复制密钥。
+- **全平台轻量单进程架构（Windows / macOS / Linux 原生支持）**：纯 Python `asyncio` + SQLite（WAL）单进程常驻，已在 **Windows 10/11（原生 Python + 无窗口计划任务自启）** 与 **macOS（LaunchAgent）** 实机验证通过，同时支持 **Linux 服务器（`systemd --user` / 前台 / Docker）**。
+- **多模型线路轮转与低成本调度**：支持 OpenAI 兼容 API（如 DeepSeek 等）与 ZCode Coding Plan（BigModel / Kimi）订阅线路轮转降级；Windows/Linux 无 `pi` 时自动直连 OpenAI 兼容端点，后台日记与低打扰反思不消耗按量 API。
 - **克制、显式的安全与审批边界**：
   - 常规查询、记录待办、工作区内普通文本编辑、给本人发文件与常规编程派单免重复打扰；
   - 线上/服务器变更（`server_change`）、以本人账号对外发消息/文件（`external_send`）、破坏性覆盖/删除重要文件须经过显式异步审批（回复「批准 编号」或「拒绝 编号」），并校验内容指纹防篡改；
@@ -58,25 +59,31 @@ python -m venv venv
 
 ```bash
 # macOS / Linux:
-./venv/bin/python app/manage.py bind-feishu --name 小伴
+./venv/bin/python app/manage.py bind-feishu --name 小伴 --owner 主人
 # Windows:
-.\venv\Scripts\python app/manage.py bind-feishu --name 小伴
+.\venv\Scripts\python.exe -X utf8 app\manage.py bind-feishu --name 小伴 --owner 主人
 ```
 
 如需手动初始化或修改模型线路（如 DeepSeek / ZCode Coding Plan），可运行 `manage.py init` 后编辑 `settings.json` 与 `data/.env`。
 
-### 3. 启动服务
+### 3. 启动与管理服务
 
-- **前台直接运行（适合 Linux 服务器 / Docker / tmux / 调试）**：
+- **安装为系统后台常驻服务（开机自启 + 异常自动拉起）**：
+  - **Windows**：自动注册无窗口任务计划程序 `AilebotXiaoBan`
+  - **macOS**：自动安装 LaunchAgent `ai.ailebot.xiaoban`
+  - **Linux**：自动生成并启用 `systemd --user` 服务 `xiaoban.service`
+
+```bash
+# macOS / Linux:
+./venv/bin/python app/manage.py install-service
+# Windows:
+.\venv\Scripts\python.exe -X utf8 app\manage.py install-service
+```
+
+- **前台直接运行（适合服务器 / Docker / tmux / 调试）**：
 
 ```bash
 ./venv/bin/python app/manage.py run
-```
-
-- **安装为系统后台服务（自动识别 Windows 开机自启 / macOS LaunchAgent / Linux systemd --user）**：
-
-```bash
-./venv/bin/python app/manage.py install-service
 ```
 
 - **查看运行状态与账本健康度**：
@@ -105,10 +112,22 @@ python -m venv venv
 ## 运行单元测试与安全校验
 
 ```bash
+# macOS / Linux:
 cd app
 ../venv/bin/python -m unittest discover -s ../tests -p 'test*.py'
 ../venv/bin/python ../tests/safety.py
+
+# Windows:
+cd app
+..\venv\Scripts\python.exe -X utf8 -m unittest discover -s ..\tests -p test*.py
+..\venv\Scripts\python.exe -X utf8 ..\tests\safety.py
 ```
+
+---
+
+## 欢迎反馈与共建（Contributing）
+
+欢迎提交 [Issue](https://github.com/bushushu2333/xiaoban/issues) 反馈使用体验、Bug 或新需求，也欢迎直接提 Pull Request 一起完善爱乐伴小伴智能体（新渠道适配、新 Coding Agent 支持、文档优化、小工具扩展等都非常欢迎）！
 
 ---
 
