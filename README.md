@@ -1,15 +1,31 @@
 # 爱乐伴小伴智能体（Ailebot XiaoBan）
 
+[![Release](https://img.shields.io/badge/release-v1.0.0-brightgreen)](https://github.com/bushushu2333/xiaoban/releases/tag/v1.0.0)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue)](#快速开始windows--macos--linux-通用)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB)](#1-准备-python-环境推荐-python-311)
+[![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+
 > 常驻个人设备或服务器的轻量级 AI 个人助理 & 多 Coding Agent 统一调度官。
 >
 > *Your always-on personal AI companion & coding-agent chief — unified across Feishu & WeChat, running natively on Windows, macOS, Linux, or any server.*
 
 ---
 
+## 最新定版：v1.0.0（2026-12-31）
+
+首个跨平台稳定定版 **[v1.0.0](https://github.com/bushushu2333/xiaoban/releases/tag/v1.0.0)** 现已发布（macOS 与 Windows 10/11 实机验收通过）：
+
+- **6 大本地 Agent 在线探测、统一顺位路由与自动接力**：实时检测本机可用执行器，未点名时按 `harness_order`（默认 `ZCode → Codex → Antigravity → OpenMausBot → Claude Code → OpenCode`）自动派单；遇到离线、限流或启动前受阻自动冷却并无缝换下一个接力，不再自己卡死或丢单。
+- **双端智能分流交付**：长文（>600 字）、`.md` 方案与各类文档附件一律稳定发往飞书，微信自动同步 3–5 行核心短摘要；支持 `09:00` 晨报与 `22:30` 日记及可选微信同步，附件校验异常时仍保留核心结论不吞正文。
+- **飞书防碎片化输入与全格式办公读取**：支持 2–3.5 秒连发「附件 + 指令」自动合并、飞书合并转发（`merge_forward`）展开，以及原生 `.xls`（`xlrd`）、`.xlsx`、`pypdf` 读取与显性工作目录 `~/Documents/XiaoBan-Work/`。
+- **一键扫码 + 跨平台常驻 + 完整安全护栏**：内置飞书 `PersonalAgent` 一键扫码建号、Windows 原生无窗口计划任务 / macOS LaunchAgent / Linux systemd、审批 6 小时自动过期、URL 无误杀凭据脱敏，以及受控 `git_push` 审批推送。
+
+---
+
 ## 核心特性
 
 - **双端合一的私聊账本**：飞书（主聊 / 长文 / 文件交付）与微信（重要提醒，窗口失效自动回落飞书）共享同一份 SQLite 上下文、待办、记忆与投递回执。
-- **统一派单与监督多个 Coding Agent**：不只是聊天机器人，可直接向本机 **Codex、Claude Code、ZCode、Antigravity** 派发新任务、读取真实会话历史、中途纠偏（`control` / `revise`）、取消交付并自动验收回传产物。
+- **统一派单、自动选路与监督 6 大本地 Agent**：不只是聊天机器人，支持按在线状态与自定义顺位自动调度本机 **ZCode、Codex、Antigravity、OpenMausBot、Claude Code、OpenCode** 派发新任务、读取真实会话历史、启动前失败自动接力、中途纠偏（`control` / `revise`）、取消交付并自动验收回传产物。
 - **飞书一键扫码开箱即用**：内置飞书官方 `PersonalAgent` 一键扫码注册（`manage.py bind-feishu`），扫码自动建机器人、开长连接、写配置并拉起后台常驻，无需手动去开放平台复制密钥。
 - **全平台轻量单进程架构（Windows / macOS / Linux 原生支持）**：纯 Python `asyncio` + SQLite（WAL）单进程常驻，已在 **Windows 10/11（原生 Python + 无窗口计划任务自启）** 与 **macOS（LaunchAgent）** 实机验证通过，同时支持 **Linux 服务器（`systemd --user` / 前台 / Docker）**。
 - **多模型线路轮转与低成本调度**：支持 OpenAI 兼容 API（如 DeepSeek 等）与 ZCode Coding Plan（BigModel / Kimi）订阅线路轮转降级；Windows/Linux 无 `pi` 时自动直连 OpenAI 兼容端点，后台日记与低打扰反思不消耗按量 API。
@@ -29,12 +45,14 @@
 Feishu (长连接 + 补收) ──┐
                          ├──▶ app/service.py (单进程 asyncio)
 WeChat (可选强提醒通道) ─┘         │
-                                   ├── app/ledger.py      SQLite 账本（消息 / 跟踪单 / 记忆 / 审计 / 回执）
-                                   ├── app/brain.py       多线路 LLM 调度（OpenAI 兼容 API / Pi 订阅包）
-                                   ├── app/assistant.py   主对话循环、工具路由、并发控制与异步审批
-                                   ├── app/workers.py     Codex / Claude Code / ZCode / Antigravity 派单与监督
-                                   ├── app/routines.py    定时提醒、每日日记、白天增量反思、GitHub 巡检
-                                   └── app/kit.py         受控工具集（只读终端 / 网页 / SSH / 飞书自聊 / 外部发送 / 看板）
+                                   ├── app/ledger.py          SQLite 账本（消息 / 跟踪单 / 记忆 / 审计 / 回执）
+                                   ├── app/intake.py          同端短窗防抖合并与附件/合并转发接入
+                                   ├── app/brain.py           多线路 LLM 调度（OpenAI 兼容 API / Pi 订阅包）
+                                   ├── app/assistant.py       主对话循环、工具路由、并发控制与异步审批
+                                   ├── app/harness_router.py  6 大本地 Agent 在线探测、顺位路由与冷却调度
+                                   ├── app/workers.py         ZCode / Codex / Antigravity / OpenMausBot / Claude / OpenCode 派单与自动接力
+                                   ├── app/routines.py        定时提醒、早报、每日日记、白天增量反思、GitHub 巡检
+                                   └── app/kit.py             受控工具集（只读终端 / 网页 / SSH / 飞书自聊 / 外发 / 受控 git_push / 看板）
 ```
 
 ---
@@ -111,7 +129,7 @@ python -m venv venv
 |---|---|---|
 | **微信强提醒通道** | `data/.env` 配置 `WEIXIN_*` | 微信窗口失效时自动回落飞书，向微信发一句消息即可刷新窗口 |
 | **飞书本人自聊 / 外发** | 安装 `lark-cli` 并配置 `FEISHU_SELF_CHAT_ID` | 支持读取本人自聊与附件、搜索同事/群、经本人审批后外发消息 |
-| **Coding Agents 派单** | 本机安装 `codex` / `claude` / `zcode` / Antigravity | 自动检测可执行文件，也可用 `XIAOBAN_*_BIN` 环境变量指定路径 |
+| **Coding Agents 派单** | 本机安装 `zcode` / `codex` / Antigravity / OpenMausBot / `claude` / `opencode` | 自动检测在线状态并按 `harness_order` 选路接力，可用 `XIAOBAN_*_BIN` 指定路径 |
 | **Antigravity 派单桥** | 在 Antigravity Automations 启用「小伴 · Antigravity 派单」 | 运行 `venv/bin/python app/agy_client.py --sidecar`，无新派单时不调模型 |
 | **本地 Markdown 任务看板** | `settings.json` 设置 `task_board_path` | 读写符合 Front-Matter 结构的 Markdown 任务目录并触发本地构建 |
 | **GitHub 只读巡检** | 本机安装并登录 `gh`，配置 `data/github-watch/config.json` | 定时汇总仓库提交、PR、Issue 与 CI 变化 |
