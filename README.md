@@ -128,6 +128,7 @@ python -m venv venv
 如果你觉得小伴好用、遇到了卡点，或者希望它新增什么贴心功能（比如支持新的聊天软件、新的 AI 工具、新的办公场景），非常欢迎：
 - 直接提一个 [Issue](https://github.com/bushushu2333/xiaoban/issues) 聊想法或报 Bug；
 - 或者提交 Pull Request 一起把它打磨得更好用！
+- 更多进阶配置（多线路兜底参考、Antigravity 派单桥模板、本地任务看板规范、微信/OpenMausBot 接入与分支协作规范），请查看 **[进阶配置与协作共建指南](docs/advanced-setup.md)**。
 
 ---
 
