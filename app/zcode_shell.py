@@ -8,7 +8,7 @@ POLICY=r'''(version 1)
 (allow file-write* (literal "/dev/null") (subpath (param "SCRATCH")) (subpath (param "PROJECT")))
 (deny file-write* (subpath (param "GIT")) (subpath (param "CODEX")) (subpath (param "CLAUDE")))
 (deny file-read-data file-write* (regex #"(^|/)([.]env([.][^/]+)?|auth[.]json|credentials[.]json|[^/]+[.](key|pem|p12|pfx|kdbx))(/|$)"))
-(deny file-read-data (regex #"(^|/)([.]ssh|[.]gnupg|[.]aws|[.]config|[.]docker|[.]kube|[.]lark-cli|[.]feishu-cli|[.]zcode/(v2|backup|cli/config[.]json)|[.]xiaoban/(rollback|data/(runs|weixin|[.]env|feishu[.]pin))|[.]codex/(auth[.]json|config[.]toml)|[.]claude([.]json|/(settings.*[.]json|[.]credentials[.]json))|Library/Keychains|[.](zshrc|zshenv|zprofile|bashrc|bash_profile|profile|netrc|npmrc|pypirc|git-credentials))(/|$)"))
+(deny file-read-data (regex #"(^|/)([.]ssh|[.]gnupg|[.]aws|[.]config|[.]docker|[.]kube|[.]lark-cli|[.]feishu-cli|[.]zcode/(v2/[^/]*config[^/]*[.]json|backup|cli/config[.]json)|[.]xiaoban/(rollback|data/(runs|weixin|[.]env|feishu[.]pin))|[.]codex/(auth[.]json|config[.]toml)|[.]claude([.]json|/(settings.*[.]json|[.]credentials[.]json))|Library/Keychains|[.](zshrc|zshenv|zprofile|bashrc|bash_profile|profile|netrc|npmrc|pypirc|git-credentials))(/|$)"))
 (allow file-read-data (subpath (param "SCRATCH")) (literal "/private/etc/ssl/cert.pem") (literal (param "CA")))
 '''
 
@@ -19,12 +19,16 @@ def diagnostic(args):
     # the whole script for an SSH invocation, including helpers and cwd writes.
     lines=args[-1].splitlines()
     while lines and (not lines[0].strip() or lines[0].startswith(". '")):lines.pop(0)
-    if not lines or not lines[0].strip().startswith(('ssh ','/usr/bin/ssh ')):return
-    if len(lines)>1 and lines[1]!='__zcode_status=$?':raise ValueError('请把只读 SSH 单独一行执行。')
-    parts=shlex.split(lines[0])
-    if len(parts)<3:raise ValueError('请指定 SSH 别名和只读命令。')
-    from readonly import ssh_read
-    r=ssh_read(parts[1],parts[2] if len(parts)==3 else shlex.join(parts[2:]))
+    if not lines:return
+    cmd=lines[0].strip()
+    if len(lines)>1 and lines[1]!='__zcode_status=$?':return
+    from readonly import ssh_health,network_check
+    if cmd.startswith(('ssh ','/usr/bin/ssh ')):
+        r=ssh_health(shlex.split(cmd)[1:])
+        if r.get('diagnostics'):print(' → '.join(r['diagnostics']))
+    else:
+        r=network_check(cmd)
+        if r is None:return
     print(r.get('output') or r.get('error') or '')
     raise SystemExit(r.get('exit_code',1))
 
@@ -51,7 +55,7 @@ def main():
     proxies=proxy_env(text)
     bash_bin=shutil.which('bash') or '/bin/bash'
     env=dict(**proxies,SSL_CERT_FILE=str(ca_file),HOME=str(Path.home()),
-             PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',LANG='en_US.UTF-8',
+             PATH=str(Path(sys.executable).parent)+os.pathsep+'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',LANG='en_US.UTF-8',
              TMPDIR=str(scratch),SHELL=bash_bin,PYTHONDONTWRITEBYTECODE='1',PAGER='cat')
     if sys.platform=='darwin' and Path('/usr/bin/sandbox-exec').exists():
         params={'CA':ca_file,'SCRATCH':scratch,'PROJECT':root,'GIT':root/'.git','CODEX':root/'.codex','CLAUDE':root/'.claude'}

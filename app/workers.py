@@ -2,7 +2,7 @@
 Each private spool contains a durable native CLI receipt and a transient events stream.
 No PA database writes, message delivery or secondary task scheduler in this module.
 """
-import asyncio, json, os, re, secrets, signal, sqlite3, subprocess, tempfile, time
+import asyncio, json, os, re, secrets, sqlite3, subprocess, tempfile, time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -10,7 +10,10 @@ from urllib.parse import unquote
 import alert_info as alerts, harness, watch, worker_cli as cli
 from privacy import scrub
 from artifacts import relative
+from private_config import Stop
 from platform_compat import IS_WIN, is_owned_by_me, kill_pid_tree, popen_group_kwargs
+import harness_router as router
+from harness_router import harness_health
 
 HOME=Path.home()
 ROOT=Path(__file__).resolve().parents[1]
@@ -21,28 +24,44 @@ FINISHED={'completed','interrupted','failed','cancelled','error','idle'}
 LIVE={}
 STARTING={}
 RATE=re.compile(r'(?i)\b(?:429|502|503|529)\b|rate.limit|overloaded|insufficient_quota|usage.limit|余额不足|额度.*用完|限流')
+DENIED=re.compile(r'(?i)operation not permitted|permission denied|sandbox.*denied|沙箱.{0,10}拒绝.{0,10}(读取|访问)')
 RISK=re.compile(r'(?i)\b(?:git\s+push|git\s+reset\s+--hard|rm\s+-(?:rf|fr)|scp\s|rsync\s|DROP\s+(?:DATABASE|TABLE)|gh\s+pr\s+create|kubectl\s+apply)\b|(?:清空|删除|覆盖|重启|部署到|写入)(?:全部|所有|生产|线上|正式站)|(?:群发|发邮件给|公开发布)')
 
 def _provider(name):
     val=str(name or '').lower().strip()
-    return {'claude code':'claude','claude-code':'claude','agy':'antigravity'}.get(val,val)
+    return {'claude code':'claude','claude-code':'claude','agy':'antigravity','mausbot':'openmausbot'}.get(val,val)
 
 def _row(r):
-    return dict(id=r['session_id'],session_id=r['session_id'],provider=r['provider'],title=alerts.topic(r['title']) or r['title'][:46],
+    return dict(**({'desktop_visible':r['desktop_visible']} if 'desktop_visible' in r else {}),id=r['session_id'],session_id=r['session_id'],provider=r['provider'],title=alerts.topic(r['title']) or r['title'][:46],
                 cwd=scrub(r['cwd']),status=r['status'],ts=r['_ts']/1000,turn_id=r['turn_id'],read_only=harness.read_only(r['provider']))
 
-def sessions(query='',limit=10):
+def sessions(query='',limit=10,provider=''):
+    """Catalog lookup only. Explicit body searches are handled by read()."""
     limit=min(50,max(1,int(limit)))
-    key=_provider(query)
-    direct=key in harness.NAMES
-    if query and not direct:
-        found=read(query=query,limit=limit).get('sessions',[])
-        rows,_=harness._rows()
-        by_id={r['session_id']:r for r in rows}
-        return [_row(by_id[r['session_id']]) for r in found if r['session_id'] in by_id]
-    rows,errors=harness._rows(key if direct else '')
+    key=_provider(provider)
+    terms=[x.strip().casefold() for x in query.split('|') if x.strip()][:12]
+    if len(terms)==1 and _provider(terms[0]) in harness.NAMES:
+        key=_provider(terms.pop())
+    rows,errors=harness._rows(key)
     if errors and not rows:raise RuntimeError('、'.join(errors))
-    return [_row(r) for r in rows if not r['archived']][:limit]
+    found=[]
+    for row in rows:
+        if row['archived']:continue
+        meta=(row['title']+' '+row['cwd']).casefold()
+        if terms and not any(t in meta for t in terms):continue
+        found.append(_row(row))
+        if len(found)==limit:break
+    return found
+
+def latest(item):
+    """Small, timestamped status, never raw shell output or inferred success."""
+    sid=item.get('session_id')
+    if not sid:return
+    detail=harness.read(sid,'',item['provider'],limit=1)
+    if len(detail['sessions'])!=1:return
+    row=detail['sessions'][0]
+    for k in ('updated_at','latest_output','recent_tools','latest_command','desktop_visible'):
+        if k in row:item[k]=row[k]
 
 def read(provider='',session_id='',query='',limit=6,offset=0,fulltext=False):
     provider=_provider(provider)
@@ -141,7 +160,7 @@ def _outcome(status,text):
     if status!='done':return status,text
     body,_,line=text.rstrip().rpartition('\n')
     state=line.strip().strip('`').strip()
-    if state in ('ZZ_STATUS=done','ZZ_STATUS=blocked','ZZ_STATUS=failed'):
+    if state in ('ZZ_STATUS=done','ZZ_STATUS=blocked','ZZ_STATUS=partial','ZZ_STATUS=failed'):
         if not body.strip():return 'response','助手未提供可验证的输出，未重复执行。'
         return state.split('=',1)[1],body.rstrip()
     # CLI exit 0 only proves that a reply was generated.
@@ -151,10 +170,10 @@ def _finish(folder,r,status,text):
     status,text=_outcome(status,text or '')
     r.update(status=status,text=scrub(text)[:6000],ended=time.time())
     if (folder/'cancel').is_file():r.update(status='blocked',text='已取消自动交付。')
-    if r['status']=='done':r.update(files=_files(r))
+    if r['status'] in ('done','partial'):r.update(files=_files(r))
     # A normal TemporaryDirectory exits cleanly. After a process crash, remove only
     # the worker's private ephemeral ZCode credentials, never owner config.
-    if r.get('provider')=='zcode':
+    if r.get('provider') in ('zcode','opencode'):
         for temp in folder.glob('tmp*/auth.json'):
             if temp.is_symlink() or temp.parent.is_symlink():continue
             temp.unlink(missing_ok=True)
@@ -177,9 +196,24 @@ def _consume(f,r):
             f.seek(offset)
             return
         try:e=json.loads(raw)
-        except ValueError:continue
-        if not isinstance(e,dict):continue
+        except ValueError:
+            if raw.strip():r['bad_stream']=True
+            continue
+        if not isinstance(e,dict):
+            r['bad_stream']=True
+            continue
         kind=e.get('type')
+        if 'tool' in str(kind) or kind in ('command_execution','file_change'):r['used']=True
+        if r.get('provider')=='opencode':
+            part=e.get('part') or {}
+            if kind=='step_start' and not r.get('started'):
+                sid=e.get('sessionID','')
+                if not cli.ID.fullmatch(sid) or (r.get('requested') and sid!=r['requested']):raise RuntimeError('OpenCode 会话不一致')
+                r.update(session_id=sid,started=time.time(),turn_id=part.get('messageID',''))
+            if kind=='step_finish' and part.get('reason')=='stop':r['finished']=True
+            if kind=='text':r['text']=_brief_reply(part.get('text') or '')
+            if kind=='error':r['error']=scrub(str((e.get('error') or {}).get('data',{}).get('message') or '执行中断'))[:200]
+            continue
         if kind=='thread.started':
             r['thread']=e.get('thread_id')
             r['thread_time']=time.time()
@@ -199,7 +233,8 @@ def _consume(f,r):
         elif kind in ('turn.completed','turn.finished'):
             r.update(finished=True,text=_brief_reply(e.get('text') or r['text']))
         elif kind in ('turn.failed','turn.error','error'):
-            err=e.get('error') or e.get('message')
+            payload=e.get('payload') or {}
+            err=e.get('error') or e.get('message') or (payload.get('error') if isinstance(payload,dict) else None)
             r['error']=scrub((err.get('message') if isinstance(err,dict) else err) or '执行中断')[:500]
         elif kind in ('assistant','text','message','message.completed'):
             msg=e.get('message') or e
@@ -207,13 +242,14 @@ def _consume(f,r):
             content=msg.get('content') or msg.get('text')
             if isinstance(content,list) and any(x.get('type')=='tool_use' for x in content if isinstance(x,dict)):r['used']=True
             if isinstance(content,(str,list)) and (text:=harness._text(content)):r['text']=_brief_reply(text)
-        if 'tool' in str(kind) or item.get('type') in ('tool_call','command_execution','file_change'):r['used']=True
+        if item.get('type') in ('tool_call','command_execution','file_change','mcp_tool_call','collab_tool_call'):r['used']=True
 
-def _target(provider,session_id,cwd,job):
-    default=WORK/str(job)
+def _target(provider,session_id,cwd,job,title=''):
+    default=WORK/str(job) if session_id or cwd else router.workspace(job,title)
     row={}
     if session_id:
-        if not cli.ID.fullmatch(session_id):raise ValueError('请给出完整会话编号。')
+        allowed=bool(re.fullmatch(r'[a-zA-Z0-9_-]{8,96}',session_id)) if provider=='openmausbot' else bool(cli.ID.fullmatch(session_id))
+        if not allowed:raise ValueError('请给出完整会话编号。')
         rows,_=harness._rows(provider,session_id)
         if len(rows)!=1 or rows[0]['archived']:raise ValueError('未唯一定位未归档会话。')
         row=rows[0]
@@ -254,9 +290,7 @@ def _resolve_turn(r):
 
 def _pidstamp(pid):
     if not pid:return ''
-    if IS_WIN:
-        p=subprocess.run(['tasklist','/FI',f'PID eq {pid}','/FO','CSV','/NH'],capture_output=True,text=True,timeout=2)
-        return p.stdout.strip() if (not p.returncode and str(pid) in p.stdout) else ''
+    if IS_WIN:return harness._win_pidstamp(pid)
     if os.getpgid(pid)!=pid:return ''
     p=subprocess.run(['/bin/ps','-o','uid=,lstart=,comm=','-p',str(pid)],capture_output=True,text=True,timeout=2,env={'LC_ALL':'C','PATH':'/usr/bin:/bin'})
     return p.stdout.strip() if not p.returncode else ''
@@ -272,7 +306,7 @@ def cancel(job_id):
     folder=_folder(job_id)
     if not (folder/'receipt.json').is_file():return dict(stopped=False,reason='未找到运行回执。')
     (folder/'cancel').touch(mode=0o600)
-    r=json.loads((folder/'receipt.json').read_text())
+    r=json.loads((folder/'receipt.json').read_bytes())
     if r.get('steer')=='pending':
         from codex_transport import withdraw
         if withdraw(r['session_id'],r['turn_id'],r.get('nonce')):
@@ -289,14 +323,20 @@ def recover(job_id):
     folder=_folder(job_id)
     unknown=dict(status='unknown',text='未取得对应任务回执，未重发。',session_id='',files=[])
     if not (folder/'receipt.json').is_file():return unknown
-    r=json.loads((folder/'receipt.json').read_text())
+    r=json.loads((folder/'receipt.json').read_bytes())
     if r['status']!='running' or str(job_id) in LIVE:return r
     # Another process may own a live diagnostic run. A different locale can
     # change ps output, so never take over solely because PID text differs.
     if r.get('owner_pid') and r['owner_pid']!=os.getpid():
-        try:os.kill(r['owner_pid'],0)
-        except ProcessLookupError:pass
-        else:return r
+        if IS_WIN:
+            # os.kill(pid, 0) terminates the target on Windows.
+            try:
+                if _pidstamp(r['owner_pid']):return r
+            except (OSError,subprocess.SubprocessError):return r
+        else:
+            try:os.kill(r['owner_pid'],0)
+            except ProcessLookupError:pass
+            else:return r
     if r.get('steer'):
         if r['steer']!='steered':
             from codex_transport import delivery
@@ -358,13 +398,13 @@ async def _steer(folder,r,row,instruction,on_start):
     return _finish(folder,r,'unknown','未取得该轮最终结果。')
 
 async def _spawn(folder,r,plan,instruction,on_start):
-    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+    with tempfile.TemporaryDirectory(dir=folder) as tmp, tempfile.TemporaryFile(dir=folder) as err:
         args,env,prompt,fds=cli.command(r['provider'],r['requested'],Path(r['cwd']),instruction,plan,tmp)
         stream=folder/'stream'
         try:
             with stream.open('wb') as output:
                 kw=dict(cwd=r['cwd'],env=env,stdin=asyncio.subprocess.PIPE,
-                        stdout=output,stderr=asyncio.subprocess.DEVNULL,**popen_group_kwargs())
+                        stdout=output,stderr=err,**popen_group_kwargs())
                 if fds and not IS_WIN:kw['pass_fds']=fds
                 p=await asyncio.create_subprocess_exec(*args,**kw)
         finally:
@@ -380,9 +420,9 @@ async def _spawn(folder,r,plan,instruction,on_start):
             done=asyncio.create_task(p.wait())
             while True:
                 await asyncio.wait([done],timeout=.18 if not r.get('started') else 1)
-                prior_thread=r.get('thread')
+                prior_thread=r.get('thread');used=r.get('used')
                 _consume(f,r)
-                if r.get('thread') and not prior_thread and not r.get('started'):
+                if (r.get('thread') and not prior_thread and not r.get('started')) or r.get('used')!=used:
                     _save(folder,r)
                 if r.get('started') and not r.get('reported'):
                     try:await asyncio.to_thread(_resolve_turn,r)
@@ -397,22 +437,32 @@ async def _spawn(folder,r,plan,instruction,on_start):
                     r['error']=('执行超过 6 小时，已停止。' if elapsed>21600 else
                                 '已获本机线程编号，4 分钟仍无启动回执，请检查网络和 CLI。' if r.get('thread')
                                 else '4 分钟未收到本机启动回执，请检查网络和 CLI。')
-                    p.terminate()
+                    r['launch_timeout']=not r['session_id']
+                    try:kill_pid_tree(p.pid,force=False)
+                    except ProcessLookupError:pass
                     await asyncio.wait([done],timeout=4)
-                    if not done.done():p.kill()
+                    if not done.done():
+                        try:kill_pid_tree(p.pid,force=True)
+                        except ProcessLookupError:pass
                     await done
+                    _consume(f,r)
                     break
+            if f.read(1):r['bad_stream']=True
+        if p.returncode and not r.get('error') and not r.get('used') and not r.get('started'):
+            # Classify startup diagnostics only. Never save stderr containing environment details.
+            err.seek(0)
+            diag=err.read(32768).decode(errors='replace')
+            if RATE.search(diag):r['error']='套餐限流'
+            elif DENIED.search(diag):r['error']='沙箱拒绝访问'
         return p.returncode
 
-async def run(job_id,provider,cwd,session_id,instruction,on_start):
+async def _single(job_id,provider,cwd,session_id,instruction,on_start,title,*,auto=False):
     if _provider(provider)=='antigravity':
         import agy_client
         return await agy_client.run(job_id,provider,cwd,session_id,instruction,on_start)
     job=str(job_id)
     folder=_folder(job)
     RUNS.mkdir(exist_ok=True,mode=0o700)
-    try:folder.mkdir(mode=0o700)
-    except FileExistsError:return await asyncio.to_thread(recover,job)
     provider=_provider(provider or ('' if session_id else 'codex'))
     r=dict(owner_pid=os.getpid(),provider=provider,session_id='',requested=session_id or '',text='',files=[],created=time.time(),status='running')
     _save(folder,r)
@@ -428,21 +478,31 @@ async def run(job_id,provider,cwd,session_id,instruction,on_start):
         if not instruction.strip() or scrub(instruction)!=instruction or len(instruction)>24000:
             return _finish(folder,r,'blocked','指令为空、过长或含凭据，未派单。')
         if RISK.search(instruction):return _finish(folder,r,'blocked','指令涉及线上、外发或破坏性操作，请另行确认该步骤。')
-        path,row=await asyncio.to_thread(_target,provider,session_id,cwd,job)
+        path,row=await asyncio.to_thread(_target,provider,session_id,cwd,job,title)
         provider=provider or row['provider']
-        if provider not in ('codex','claude','zcode'):
+        if provider=='openmausbot':
+            if session_id and row['status'] not in ('completed','done','partial','failed','blocked'):
+                return _finish(folder,r,'blocked','OpenMausBot 原会话状态不明，未重复派单。')
+            from maus_client import invoke
+            r.update(cwd=str(path)); _save(folder,r)
+            status,msg=await invoke(router.settings(),job,folder,r,instruction,started,_save)
+            return _finish(folder,r,status,msg)
+        if provider not in ('codex','claude','zcode','opencode'):
             return _finish(folder,r,'blocked','该工具仅能查阅，未启动。')
         r.update(cwd=str(path),provider=provider,previous=row.get('turn_id',''))
         if session_id and row['status'] in FINISHED and any(
                 x is not r and x.get('session_id')==session_id and x.get('status')=='running' for x in LIVE.values()):
             return _finish(folder,r,'blocked','原会话尚在执行，未另起副本。')
         if session_id and row['status'] not in FINISHED:return await _steer(folder,r,row,instruction,started)
-        plans=('native',) if provider=='codex' else cli.PLANS
+        plans=router.plans(provider)
         for plan in plans:
             if (folder/'cancel').exists():break
             try:code=await _spawn(folder,r,plan,instruction,started)
-            except (KeyError,ValueError) as exc:
-                if provider=='codex' or r.get('pid'):raise
+            except (OSError,KeyError,ValueError,Stop) as exc:
+                if r.get('pid'):raise
+                if isinstance(exc,OSError):
+                    return _finish(folder,r,'offline','本机命令未能启动，请检查程序和工作目录。')
+                if provider=='codex':return _finish(folder,r,'offline','本机 Codex 配置不可用，请检查模型与工具设置。')
                 continue
             if r['session_id'] and code==0 and r.get('finished') and not r['text']:
                 result=await asyncio.to_thread(_resolve_turn,r)
@@ -450,9 +510,14 @@ async def run(job_id,provider,cwd,session_id,instruction,on_start):
             if r['session_id'] and code==0 and r.get('finished') and r.get('text'):
                 return _finish(folder,r,'done',r['text'])
             # Switch only after an explicit capacity rejection and before any tool call.
-            if r.get('used') or not RATE.search(r.get('error','')) or plan==plans[-1]:break
+            if RATE.search(r.get('error','')):router.limit(plan)
+            if auto or r.get('used') or r.get('bad_stream') or not RATE.search(r.get('error','')) or plan==plans[-1]:break
+            # Explicit orders stay on the chosen harness. Clear old process identity before
+            # launching another subscription and, where present, retain the native session.
+            for key in ('pid','stamp','plan','started','thread','thread_time'):r.pop(key,None)
             r.update(requested=r.get('session_id') or r['requested'],text='',error='',finished=False,turn_id='')
         error=r.get('error','')
+        if not r.get('pid') and not r.get('used'):return _finish(folder,r,'offline','套餐或执行入口暂不可用。')
         reason='套餐限流或额度不足。' if RATE.search(error) else alerts._brief(error,110)
         return _finish(folder,r,'failed',reason or '没有取得可验证的执行结果，未重复派单。')
     except (ValueError,PermissionError) as exc:
@@ -462,3 +527,76 @@ async def run(job_id,provider,cwd,session_id,instruction,on_start):
     finally:
         LIVE.pop(job,None)
         if STARTING.get(session_id)==job:STARTING.pop(session_id,None)
+
+def _retryable(result):
+    if result.get('used') or result.get('steer') or result.get('bad_stream'):return False
+    status=result.get('status')
+    if status=='offline':return True
+    if status not in ('blocked','failed'):return False
+    error=result.get('error','')
+    if RATE.search(error) or (result.get('launch_timeout') and not result.get('started')):return True
+    return bool(DENIED.search(error or (result.get('text','') if result.get('finished') else '')))
+
+async def run(job_id,provider,cwd,session_id,instruction,on_start,*,title='',on_switch=None):
+    """One ticket. Only a known pre-action failure of a fresh automatic order may hand off."""
+    job=str(job_id)
+    folder=_folder(job)
+    provider=_provider(provider or ('' if session_id else 'auto'))
+    auto=provider=='auto' and not session_id
+    if provider=='auto' and session_id:provider=''
+    if folder.exists():return await asyncio.to_thread(recover,job)
+    if session_id and not provider:
+        found,_=await asyncio.to_thread(harness._rows,'',session_id)
+        if len(found)==1:provider=found[0]['provider']
+    if provider=='antigravity':
+        return await _single(job,provider,cwd,session_id,instruction,on_start,title)
+    RUNS.mkdir(exist_ok=True,mode=0o700)
+    try:folder.mkdir(mode=0o700)
+    except FileExistsError:return await asyncio.to_thread(recover,job)
+    requested_cwd=cwd
+    rows=await asyncio.to_thread(harness_health) if auto or provider=='openmausbot' else {}
+    if auto and cwd:
+        rows['antigravity']=dict(status='offline',reason='只能在 Antigravity 专用工作区创建新任务')
+    queue=[k for k,v in rows.items() if v['status']=='online'] if auto else [provider]
+    if provider=='openmausbot' and rows[provider]['status']!='online':queue=[]
+    if not queue:
+        return _finish(folder,dict(session_id='',provider=provider,files=[],created=time.time()),'blocked',
+                       router.explain(rows) if auto else rows[provider]['reason'])
+    previous=None
+    reason=''
+    attempts=[]
+    for name in queue:
+        if (folder/'cancel').exists():break
+        if previous:
+            if on_switch:await on_switch(previous,name,reason)
+            if (folder/'cancel').exists():break
+        if name=='antigravity':
+            import agy_client
+            result=await agy_client.run(job,name,requested_cwd,'',instruction,on_start,auto=True)
+            if result['status']=='running':
+                while True:
+                    result=await asyncio.to_thread(agy_client.recover,job)
+                    if result.get('session_id'):
+                        await on_start(result['session_id'])
+                        return result
+                    if result['status']!='running':break
+                    await asyncio.sleep(2)
+                if (folder/'claimed').exists() or (folder/'cancel').exists():return result
+                (folder/'antigravity.json').rename(folder/'antigravity.expired')
+            if result.get('status')=='blocked':result['status']='offline'
+        else:
+            result=await _single(job,name,cwd,session_id,instruction,on_start,title,auto=auto)
+        if result.get('cwd') and name!='antigravity':cwd=result['cwd']
+        if not auto or not _retryable(result) or (folder/'cancel').exists():
+            if result.get('status')=='offline':result['status']='blocked'
+            if attempts:result['handoffs']=attempts
+            if name!='antigravity':_save(folder,result)
+            return result
+        previous=name
+        reason=result.get('text','')[:120] or '没有开始执行'
+        router.cool(name,reason)
+        attempts.append(dict(provider=name,reason=reason))
+    summary=await asyncio.to_thread(harness_health)
+    if requested_cwd:summary['antigravity']=rows['antigravity']
+    reason='已取消，未重复派单。' if (folder/'cancel').exists() else router.explain(summary)
+    return _finish(folder,dict(provider='auto',session_id='',created=time.time(),files=[],handoffs=attempts),'blocked',reason)

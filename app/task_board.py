@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from platform_compat import is_owned_by_me, is_private_mode, lock_file, open_nofollow_ro
+from platform_compat import IS_WIN, is_owned_by_me, is_private_mode, lock_file, open_nofollow_ro, python_bin
 from privacy import scrub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,9 +83,25 @@ _BUILD_POLICY = r"""(version 1)
 """
 
 
+def _python_options():
+    if not IS_WIN:
+        return {}
+    return {'creationflags': subprocess.CREATE_NO_WINDOW}
+
+
+def _board_env():
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'TZ': 'Asia/Shanghai'}
+    if IS_WIN:
+        env['PATH'] = str(Path(python_bin()).parent)
+        for name in ('SystemRoot', 'WINDIR', 'TEMP', 'TMP'):
+            if os.environ.get(name):
+                env[name] = os.environ[name]
+    return env
+
+
 def _build(root, code):
     py_cmd = [
-        str(Path(sys.executable).resolve()),
+        str(Path(python_bin()).resolve()), '-X', 'utf8',
         '-IBS',
         '-c',
         "import sys; __file__=sys.argv[0]='build.py'; exec(compile(sys.stdin.buffer.read(),__file__,'exec'))",
@@ -109,7 +125,8 @@ def _build(root, code):
         timeout=30,
         check=True,
         capture_output=True,
-        env={'PATH': '/usr/bin:/bin', 'TZ': 'Asia/Shanghai'},
+        env=_board_env(),
+        **_python_options(),
     )
 
 
@@ -174,15 +191,16 @@ def read(query='', key='', limit=20):
 
 def _read_live():
     """Run in a subprocess so a sleeping volume or slow mount never blocks the event loop."""
-    env = {'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8'}
+    env = _board_env()
     if os.environ.get('XIAOBAN_TASK_BOARD_PATH'):
         env['XIAOBAN_TASK_BOARD_PATH'] = os.environ['XIAOBAN_TASK_BOARD_PATH']
     worker = subprocess.Popen(
-        [sys.executable, '-IB', str(Path(__file__).resolve())],
+        [python_bin(), '-X', 'utf8', '-IB', str(Path(__file__).resolve())],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
+        **_python_options(),
         text=True,
         encoding='utf-8',
     )

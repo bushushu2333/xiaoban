@@ -9,6 +9,10 @@
       "deepseek-chat"
     ]
   ],
+  "harness_order": ["zcode", "codex", "antigravity", "openmausbot", "claude", "opencode"],
+  "approval_hours": 6,
+  "weixin_summary": false,
+  "morning": "09:00",
   "diary": "22:30",
   "active_hours": [8, 22],
   "reflect_minutes": 90,

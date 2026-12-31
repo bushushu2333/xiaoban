@@ -33,7 +33,7 @@ def _base(job):
     if base.resolve()!=base: raise ValueError('跟单目录无效。')
     return base
 
-def _order(job):
+def _order(job,auto=False):
     """The sidecar never accepts instructions from a user-owned work directory."""
     with contextlib.closing(sqlite3.connect((DATA/'pa.db').as_uri()+'?mode=ro',uri=True)) as db:
         row=db.execute("""SELECT j.body,j.version,j.created FROM jobs j JOIN messages m ON m.id=j.ref
@@ -42,8 +42,11 @@ def _order(job):
         AND m.status IN ('processing','processed') AND m.mid IS NOT NULL""",(job,)).fetchone()
     if not row: raise ValueError('原委托已结束，未投递。')
     body=json.loads(row[0])
-    if body.get('provider') not in ('antigravity','agy'): raise ValueError('委托来源不匹配。')
-    if not 0 <= time.time()-row[2] < WAIT: raise ValueError('派单已过期，未重发。')
+    if auto:
+        if body.get('provider','auto')!='auto' or body.get('session_id') or body.get('cwd'):
+            raise ValueError('不是新建的自动派单。')
+    elif body.get('provider') not in ('antigravity','agy'): raise ValueError('委托来源不匹配。')
+    if not 0 <= time.time()-row[2] < (21600 if auto else WAIT): raise ValueError('派单已过期，未重发。')
     return body,row[1]
 
 def _identity(body):
@@ -127,7 +130,7 @@ def _consume(folder):
         if (folder/'cancel').exists() or (folder/'receipt.json').exists() or (folder/'claimed').exists():return
         r=_load(folder)
         try:
-            body,v=_order(folder.name)
+            body,v=_order(folder.name,r.get('auto',False))
             if (r['version']!=v or r['identity']!=_identity(body) or r['requested']!=body.get('session_id','') or
                     not 0 <= time.time()-r['created']<WAIT):raise ValueError()
             sid=r['requested']
@@ -188,18 +191,18 @@ def cancel(job_id):
             return dict(stopped=False,reason='已停止跟踪，Antigravity 已领取的任务须在原会话中停止。')
         return dict(stopped=True,reason='已撤销尚未领取的派单。')
 
-async def run(job_id,provider,cwd,session_id,instruction,on_start):
+async def run(job_id,provider,cwd,session_id,instruction,on_start,*,auto=False):
     from workers import RISK
     from privacy import scrub
     folder=_base(job_id)
     def blocked(reason):return dict(status='blocked',provider='antigravity',session_id='',text=reason,files=[])
-    if folder.exists():
+    if folder.exists() and (not auto or (folder/'antigravity.json').exists()):
         return await asyncio.to_thread(recover,job_id) if (folder/'antigravity.json').exists() else blocked('跟踪单已使用。')
     if not ready():return blocked(OFF)
     if provider not in ('antigravity','agy') or not instruction.strip() or RISK.search(instruction) or scrub(instruction)!=instruction:
         return blocked('请通过小伴单独确认高风险操作。')
     if session_id and not next(_logs(session_id),None):return blocked('找不到目标 Antigravity 会话。')
-    try:body,ver=_order(job_id)
+    try:body,ver=_order(job_id,auto)
     except (ValueError,KeyError):return blocked('找不到有效的主人私聊委托。')
     if body.get('session_id','')!=session_id or not instruction.startswith(body['instruction']):return blocked('委托与会话不匹配，未执行。')
     project=WORK/job_id
@@ -207,8 +210,15 @@ async def run(job_id,provider,cwd,session_id,instruction,on_start):
         return blocked('Antigravity 新任务使用小伴专用工作区。请留空目录，或指定原会话续跑。')
     if project.resolve()!=project:return blocked('工作区路径异常。')
     project.mkdir(mode=0o700,parents=True,exist_ok=True)
-    folder.mkdir(mode=0o700,parents=True)
-    r=dict(provider='antigravity',status='running',requested=session_id,session_id='',version=ver,identity=_identity(body),
+    folder.mkdir(mode=0o700,parents=True,exist_ok=auto)
+    if auto:
+        if (folder/'cancel').exists() or (folder/'claimed').exists():return blocked('任务已取消或已领取。')
+        old=folder/'receipt.json'
+        if old.exists():
+            import workers
+            if not workers._retryable(json.loads(old.read_bytes())):return blocked('已有执行记录，不能重复派单。')
+            old.rename(folder/'before-agy.json')
+    r=dict(auto=auto,provider='antigravity',status='running',requested=session_id,session_id='',version=ver,identity=_identity(body),
            marker='ZZAGY-'+secrets.token_hex(12),text='',files=[],cwd=str(project),created=time.time())
     _write(folder/'antigravity.json',r)
     # PA's four-second recovery loop will observe the real conversation and handle final delivery.

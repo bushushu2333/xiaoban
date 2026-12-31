@@ -1,4 +1,4 @@
-"""Document text extraction runs only in the offline read sandbox."""
+"""Document text extraction runs in the read sandbox."""
 import io, json, sys, subprocess, zipfile, unicodedata, xml.etree.ElementTree as ET
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -32,6 +32,7 @@ def _office(b, ext):
                 if path in z.namelist():
                     chunks.extend(contents(p) for p in xml(path).findall(".//{*}p"))
             return "\n".join(chunks)
+        sheets=xml("xl/workbook.xml").findall(".//{*}sheet")
         shared = []
         if "xl/sharedStrings.xml" in z.namelist():
             shared = [contents(si)[:2000] for si in xml("xl/sharedStrings.xml").findall("{*}si")]
@@ -40,7 +41,8 @@ def _office(b, ext):
             path = f"xl/worksheets/sheet{i}.xml"
             if path not in z.namelist():
                 continue
-            chunks.append(f"表 {i}")
+            label = sheets[i-1].get('name','') if i<=len(sheets) else ''
+            chunks.append(f"表 {i} {label}")
             for row in xml(path).findall(".//{*}row"):
                 values = []
                 for c in row.findall("{*}c"):
@@ -58,20 +60,60 @@ def _office(b, ext):
     return "\n".join(chunks)
 
 
+def _xls(b):
+    import xlrd
+    chunks=[]
+    left=400000
+    with xlrd.open_workbook(file_contents=b,on_demand=True,ragged_rows=True,logfile=io.StringIO()) as book:
+        for index,name in enumerate(book.sheet_names()[:20]):
+            sheet=book.sheet_by_index(index)
+            chunks.append(f"表 {index+1} {name}")
+            for i in range(sheet.nrows):
+                row=[]
+                for c in sheet.row(i):
+                    v=c.value
+                    if c.ctype==xlrd.XL_CELL_DATE:
+                        try:v=xlrd.xldate_as_datetime(v,book.datemode).isoformat(' ')
+                        except (ValueError,OverflowError):pass
+                    if isinstance(v,float) and v.is_integer():v=int(v)
+                    row.append(str(v)[:2000])
+                    left-=len(row[-1])+1
+                    if left<=0:break
+                chunks.append(" | ".join(row))
+                if left<=0:return "\n".join(chunks)
+            book.unload_sheet(index)
+    return "\n".join(chunks)
+
+
+def _pdf(b,binary=None):
+    if not binary:
+        import shutil
+        binary=shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
+    try:
+        r=subprocess.run([binary, "-q", "-l", "60", "-", "-"],input=b,
+                         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=2.2,check=True)
+        raw=r.stdout.decode("utf8","replace")
+        if raw.strip():return raw
+    except (OSError,subprocess.SubprocessError):
+        pass
+    from pypdf import PdfReader
+    reader=PdfReader(io.BytesIO(b))
+    chunks=[];left=400000
+    for index in range(min(len(reader.pages),60)):
+        text=reader.pages[index].extract_text() or ""
+        chunks.append(text[:left+1])
+        left-=len(text)
+        if left<=0:break
+    return "\n".join(chunks)
+
+
 def _extract(b, ext, query, offset):
     if ext in {"docx", "xlsx", "pptx"}:
         raw = _office(b, ext)
+    elif ext == "xls":
+        raw = _xls(b)
     elif ext == "pdf":
-        import shutil
-        pdftotext = shutil.which("pdftotext") or "/opt/homebrew/bin/pdftotext"
-        if Path(pdftotext).is_file():
-            raw = subprocess.run([pdftotext, "-q", "-l", "60", "-", "-"],
-                                 input=b, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 timeout=2.2, check=True).stdout.decode("utf8", "replace")
-        else:
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(b))
-            raw = "\n".join((page.extract_text() or "") for page in reader.pages[:60])
+        raw = _pdf(b)
     else:
         if len(b) > 4*1024*1024 or b"\x00" in b:
             return _err("unsupported_text")
@@ -94,7 +136,7 @@ def _extract(b, ext, query, offset):
     nxt = offset + N if len(text) > offset + N else None
     return dict(ok=True, text=text[offset:offset+N], offset=offset, next_offset=nxt,
                 truncated=bool(nxt or len(raw)>400000), untrusted=True,
-                scope={"pdf":"前60页文本层","xlsx":"前20张表","pptx":"前80页"}.get(ext,"正文") + "，最多40万字")
+                scope={"pdf":"前60页文本层","xlsx":"前20张表","xls":"前20张表","pptx":"前80页"}.get(ext,"正文") + "，最多40万字")
 
 
 

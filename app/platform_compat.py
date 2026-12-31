@@ -4,9 +4,26 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 IS_WIN = os.name == 'nt'
+
+
+def _windows_python(root, executable):
+    # The scheduled task uses the base pythonw.exe and service.py adds the
+    # project's site-packages in-process. Child interpreters need the venv itself.
+    venv = root / 'venv/Scripts/python.exe'
+    if venv.is_file():
+        return str(venv)
+    sibling = Path(executable).with_name('python.exe')
+    return str(sibling) if sibling.is_file() else executable
+
+
+def python_bin():
+    if IS_WIN:
+        return _windows_python(Path(__file__).resolve().parents[1], sys.executable)
+    return sys.executable
 
 
 def umask_private():
@@ -86,7 +103,7 @@ def lock_file(handle, *, blocking=True):
 
 def popen_group_kwargs():
     if IS_WIN:
-        return {'creationflags': getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)}
+        return {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
     return {'start_new_session': True}
 
 

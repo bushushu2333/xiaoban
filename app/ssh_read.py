@@ -148,19 +148,44 @@ def redact(text):
     return scrub(text)
 
 
-def diagnostic(host,command,run,env,work,config=None):
+def invocation(args):
+    args=list(args)
+    verbose=bool(args and args[0]=='-v')
+    if verbose:args.pop(0)
+    require(args and not args[0].startswith('-'))
+    host=args.pop(0)
+    return host,' '.join(args) or 'uptime',verbose
+
+def diagnostic(host,command,run,env,work,config=None,verbose=False):
+
     config=Path(config or Path.home()/'.ssh/config')
     known=hosts(config)
     if host not in known:raise ValueError('请改用 ssh_hosts 返回的已配置别名。')
     query=compile_command(command)
     ssh_bin=shutil.which('ssh') or '/usr/bin/ssh'
-    base_cmd=[ssh_bin,'-nT','-F',str(config),*['-o'+o for o in OPTIONS],'--',host,query]
+    base_cmd=[ssh_bin,'-nT','-F',str(config),*(['-v'] if verbose else []),*['-o'+o for o in OPTIONS],'--',host,query]
     if sys.platform=='darwin' and Path('/usr/bin/sandbox-exec').exists():
         policy='(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
         cmd=['/usr/bin/sandbox-exec','-p',policy,*base_cmd]
     else:
         cmd=base_cmd
-    result=run(cmd,env,work,22)
+    result=run(cmd,env,work,20)
+    if verbose:
+        # Do not expose raw diagnostics, which include keys, accounts, config paths and IPs.
+        raw=result['output']
+        stages=[]
+        for needle,label in (('Connecting to ','开始连接'),('Connection established','TCP 已连通'),
+                      ('Remote protocol version','协议握手完成'),('is known and matches','主机密钥匹配'),
+                      ('Authenticated to ','认证通过'),('Sending command:','已请求只读命令')):
+            if needle in raw:stages.append(label)
+        result['diagnostics']=stages
+        # Only surface remote stdout after the authenticated command starts.
+        output=raw.split('debug1: Sending command:',1)
+        body=output[1].splitlines()[1:] if len(output)==2 else []
+        result['output']='\n'.join(line for line in body if not re.match(
+            r'^(?:debug[0-9]:|Authenticated to |Transferred:|Bytes per second:|OpenSSH_|Connection to |Warning:|Load key )',line))
+        if result['exit_code']==255:
+            return dict(host=host,exit_code=255,diagnostics=stages,error='SSH 未连通，已停止重试。')
     if result['exit_code']==255:
         return dict(host=host,exit_code=255,error='SSH 连接或认证失败，请核对已配置别名及主机密钥。不要猜测地址或连续重试。')
     if NGINX_CONFIG in query:

@@ -3,17 +3,26 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 import json
+import re
 import os
 import sqlite3
 import time
 import zlib
+from contextlib import contextmanager
 
 from privacy import scrub
 import watch
 
 HOME = Path.home()
-NAMES = {'codex': 'Codex', 'zcode': 'ZCode', 'claude': 'Claude Code', 'antigravity':'Antigravity'}
+NAMES = {'codex': 'Codex', 'zcode': 'ZCode', 'claude': 'Claude Code', 'antigravity':'Antigravity','opencode':'OpenCode','openmausbot':'OpenMausBot'}
 CATALOG = {
+    'opencode': """
+    SELECT s.id,s.directory,s.title,max(s.time_updated,coalesce(m.time_updated,0)),
+           CASE WHEN json_extract(m.data,'$.error') IS NOT NULL THEN 'error'
+                WHEN json_extract(m.data,'$.finish')='stop' THEN 'completed'
+                ELSE 'running' END,m.id,(s.time_archived IS NOT NULL),0,m.time_updated,m.id
+    FROM session s LEFT JOIN message m ON m.id=(SELECT id FROM message WHERE session_id=s.id
+        ORDER BY time_created DESC,id DESC LIMIT 1) WHERE s.parent_id IS NULL""",
     'codex': """
     SELECT t.id,t.cwd,coalesce(nullif(t.name,''),t.title),coalesce(t.updated_at_ms,t.updated_at*1000),
            u.status,u.turn_id,t.archived,t.is_pinned,u.completed_at*1000,t.rollout_path
@@ -24,12 +33,15 @@ CATALOG = {
     'zcode': """
     SELECT s.id,coalesce(nullif(t.root_path,''),nullif(s.owner_project_path,''),t.workspace_path,s.directory),
            coalesce(t.title,s.title),max(s.time_updated,coalesce(t.updated_at,0),coalesce(m.time_updated,0)),
-           CASE WHEN t.task_status='running' OR m.time_created>u.completed_at OR m.time_updated>u.completed_at
-                       OR (u.turn_id IS NULL AND json_extract(m.data,'$.role')='user')
+           CASE WHEN t.task_status='running' OR m.time_created>u.completed_at OR (u.completed_at IS NULL AND m.time_updated>u.started_at)
+                       OR (u.turn_id IS NULL AND s.last_outcome IS NULL AND
+                           (json_extract(m.data,'$.role')='user' OR (json_extract(m.data,'$.role')='assistant'
+                           AND coalesce(json_extract(m.data,'$.finish'),'tool-calls')='tool-calls'
+                           AND json_extract(m.data,'$.error') IS NULL)))
                        OR (u.turn_id IS NOT NULL AND u.completed_at IS NULL)
                   THEN 'running' ELSE coalesce(s.last_outcome,u.status,t.task_status) END,
            coalesce(u.turn_id,m.id),(s.time_archived IS NOT NULL OR coalesce(t.archived,0)),
-           t.pinned,u.completed_at,m.id
+           t.pinned,u.completed_at,m.id,(t.task_id IS NOT NULL)
     FROM session s LEFT JOIN meta.tasks t ON t.task_id=s.id
     LEFT JOIN message m ON m.id=(SELECT id FROM message WHERE session_id=s.id
                                   ORDER BY sequence DESC,time_created DESC,id DESC LIMIT 1)
@@ -56,13 +68,48 @@ def _text(parts):
         p.get('text', '') for p in parts or [] if isinstance(p, dict) and p.get('type') == 'text')
 
 
+def _win_pidstamp(pid):
+    """Read liveness and immutable creation time without sending a signal on Windows."""
+    import ctypes
+    from ctypes import wintypes as win
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [win.DWORD, win.BOOL, win.DWORD]
+    kernel.OpenProcess.restype = win.HANDLE
+    kernel.GetProcessTimes.argtypes = [win.HANDLE] + [ctypes.POINTER(win.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = win.BOOL
+    kernel.WaitForSingleObject.argtypes = [win.HANDLE, win.DWORD]
+    kernel.WaitForSingleObject.restype = win.DWORD
+    kernel.CloseHandle.argtypes = [win.HANDLE]
+    kernel.CloseHandle.restype = win.BOOL
+    # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    handle = kernel.OpenProcess(0x1000 | 0x100000, False, pid)
+    if not handle:
+        return ''
+    try:
+        times = [win.FILETIME() for _ in range(4)]
+        if kernel.WaitForSingleObject(handle, 0) != 258:  # WAIT_TIMEOUT
+            return ''
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return ''
+        return f'{pid}/{times[0].dwHighDateTime}/{times[0].dwLowDateTime}'
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _claude(since_ms=0):
     root = HOME / '.claude'
     active = {}
     for path in (root / 'sessions').glob('*.json'):
         try:
             e = json.loads(path.read_bytes())
-            os.kill(int(e['pid']), 0)
+            pid = int(e['pid'])
+            if pid <= 0:
+                continue
+            if os.name == 'nt':
+                if not _win_pidstamp(pid):
+                    continue
+            else:
+                os.kill(pid, 0)
             active[e['sessionId']] = e.get('status') or 'active'
         except (ValueError, KeyError, OSError):
             continue
@@ -91,14 +138,40 @@ def _claude(since_ms=0):
                    False, False, ts, messages[::-1])
 
 
+def _opencode_db():
+    custom=os.environ.get('XIAOBAN_OPENCODE_DB')
+    if custom:return Path(custom).expanduser().resolve()
+    roots=[Path(os.environ.get('XDG_DATA_HOME') or HOME/'.local/share')]
+    if os.name=='nt':
+        roots.extend(Path(os.environ[k]) for k in ('LOCALAPPDATA','APPDATA') if os.environ.get(k))
+    paths=[root/'opencode/opencode.db' for root in roots]
+    return next((path for path in paths if path.is_file()),paths[0])
+
+@contextmanager
+def _source(provider):
+    if provider=='opencode':
+        db=sqlite3.connect(watch.uri(_opencode_db()),uri=True,timeout=.2)
+        try:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('PRAGMA trusted_schema=OFF')
+            yield db
+        finally:db.close()
+    else:
+        with watch.source(HOME,NAMES[provider]) as db:yield db
+
 def _row(provider, fields):
-    sid, cwd, title, ts, status, turn, archived, pinned, ended, extra = fields
+    sid, cwd, title, ts, status, turn, archived, pinned, ended, extra,*meta = fields
+    # PA-generated directories carry the actual owner-facing title, while
+    # some CLIs use the first input file path as their auto-generated title.
+    project=Path(cwd or '')
+    if project.parent==HOME/'Documents/XiaoBan-Work' and (m:=re.fullmatch(r'[0-9]{8}-(.+)-[0-9a-f]{10}',project.name)):
+        title=m[1]
     if provider=='zcode':
         if status=='running':
             turn, ended = extra, None
     if status in ('running','inProgress') and time.time()*1000 - ts > 3_600_000:
         status = 'unverified'
-    return dict(provider=provider, session_id=sid, cwd=cwd or '', title=scrub(title or '')[:150],
+    return dict(**({'desktop_visible':bool(meta[0])} if provider=='zcode' and meta else {}), provider=provider, session_id=sid, cwd=cwd or '', title=scrub(title or '')[:150],
                 status=status or 'unknown', turn_id=turn or '', archived=bool(archived),
                 updated_at=datetime.fromtimestamp(ts / 1000).astimezone().isoformat(timespec='seconds'),
                 _ts=ts, _ended=ended, _pinned=pinned, _extra=extra)
@@ -106,17 +179,22 @@ def _row(provider, fields):
 
 def _rows(provider='', session_id='', *, since_ms=0):
     if provider and provider not in NAMES:
-        raise ValueError('provider 应为 codex、zcode、claude 或 antigravity')
+        raise ValueError('可查询的平台 '+'、'.join(NAMES))
     rows, errors = [], []
     for key in ([provider] if provider else NAMES):
         try:
-            if key == 'antigravity':
+            if key=='openmausbot':
+                # The optional bridge never scans unassigned bot conversations.
+                from maus_client import records as bot_records
+                records=bot_records(HOME,session_id,since_ms)
+            elif key == 'antigravity':
                 from antigravity_read import rows as brain_rows
                 records = brain_rows(HOME,session_id,since_ms)
             elif key == 'claude':
                 records = _claude(since_ms)
             else:
-                with watch.source(HOME, NAMES[key]) as db:
+                if key=='opencode' and not _opencode_db().is_file():continue
+                with _source(key) as db:
                     records = db.execute(CATALOG[key]).fetchall()
             rows.extend(_row(key, r) for r in records if not session_id or r[0] == session_id)
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -156,9 +234,9 @@ def _messages(db, r):
     sid = r['session_id']
     if r['provider'] == 'antigravity':
         yield from r['_extra']['messages']
-    elif r['provider'] == 'claude':
+    elif r['provider'] in ('claude','openmausbot'):
         yield from r['_extra']
-    elif r['provider'] == 'zcode':
+    elif r['provider'] in ('zcode','opencode'):
         sql = """SELECT json_extract(m.data,'$.role'),json_extract(p.data,'$.text')
                  FROM message m JOIN part p ON m.id=p.message_id
                  WHERE m.session_id=? AND p.session_id=m.session_id
@@ -166,7 +244,8 @@ def _messages(db, r):
                    AND NOT coalesce(json_extract(p.data,'$.synthetic'),0)
                    AND NOT coalesce(json_extract(p.data,'$.ignored'),0)
                  ORDER BY m.sequence DESC,m.time_created DESC,p.sequence DESC,p.time_created DESC"""
-        for role, text in db.execute(sql, (sid,)):
+        if r['provider']=='opencode':sql=sql.replace('m.sequence DESC,','').replace('p.sequence DESC,','')
+        for role, text in db.execute(sql,(sid,)):
             if role in ('user','assistant') and text:
                 yield role, text
     else:
@@ -262,7 +341,7 @@ def _search(provider, rows, terms, offset, limit, by_id):
     from contextlib import nullcontext
     hits, errors = [], []
     try:
-        with (nullcontext() if provider in ('claude','antigravity') else watch.source(HOME, NAMES[provider])) as db:
+        with (nullcontext() if provider in ('claude','antigravity','openmausbot') else _source(provider)) as db:
             deadline = time.monotonic() + 24
             if db:
                 db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
@@ -303,6 +382,16 @@ def _search(provider, rows, terms, offset, limit, by_id):
                     if terms:
                         artifacts=sorted(artifacts,key=lambda a:not any(t in a['name'].casefold() for t in terms))
                     out.update(summaries=r['_extra']['summaries'],artifacts=artifacts[:10])
+                if provider in ('zcode','opencode') and not terms:
+                    # CLI-only jobs have no desktop row. Show real tool progress before the final reply,
+                    # without handing the model raw command arguments or terminal output.
+                    tools=db.execute('''SELECT json_extract(data,'$.tool'),json_extract(data,'$.state.status'),
+                         json_extract(data,'$.state.input.description'),time_updated FROM part
+                         WHERE session_id=? AND json_extract(data,'$.type')='tool'
+                         ORDER BY time_updated DESC,time_created DESC LIMIT 3''',(r['session_id'],)).fetchall()
+                    if tools:
+                        out['recent_tools']=[dict(tool=scrub(name or '')[:60],status=state,description=scrub(label or '')[:120],
+                            ts=updated/1000) for name,state,label,updated in tools if isinstance(name,str) and isinstance(label,(str,type(None)))]
                 if provider == 'codex':
                     from codex_transport import delivery
                     last = db.execute('''SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=?
@@ -335,11 +424,11 @@ def read(session_id='', query='', provider='', limit=4, offset=0, days=0, exclud
     rows = _scope(rows,days,exclude_id)
     examined=len(rows)
     # Search metadata first. Avoid loading hundreds of transcripts for a direct
-    # title hit. A missing term or no direct hit still falls back to body search.
+    # title hit. Terms are alternatives. Full-text mode still checks every body.
     metadata=False
     if mode=='task' and not session_id:
         titles=[r for r in rows if any(t in (r['title']+' '+r['cwd']).casefold() for t in terms)]
-        if titles and all(any(t in (r['title']+' '+r['cwd']).casefold() for r in titles) for t in terms):
+        if titles:
             # AGY conversations often switch topics. Their visible bodies are already loaded.
             rows=titles+[r for r in rows if r['provider']=='antigravity' and r not in titles]
             metadata=any(r['provider']!='antigravity' for r in rows)

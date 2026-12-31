@@ -7,8 +7,8 @@ try:
 except ImportError:
     _CA = str(Path(ssl.get_default_verify_paths().cafile or '/etc/ssl/cert.pem').resolve())
 from privacy import scrub
-from net_read import proxy_env,sandbox_network
-from platform_compat import IS_WIN, build_path, kill_pid_tree, popen_group_kwargs
+from net_read import proxy_env,sandbox_network,diagnostic_argv
+from platform_compat import IS_WIN, build_path, kill_pid_tree, popen_group_kwargs, python_bin
 
 Z=Path(__file__).resolve().parents[1]
 WORK=Z/'work'
@@ -31,12 +31,12 @@ PROFILE=r'''(version 1)
   (subpath (param "OLD"))
   (subpath (param "DB"))
   (subpath (param "LOGS"))
-  (regex #"(^|/)([.]xiaoban/(rollback|logs|data)|[.]claude[.]json|[.]zsh_history|[.]bash_history|[.]python_history|[.]zsh_sessions|[.]local/share/keyrings|[.]config|[.]codex/[^/]*(auth|account|credential|secret)[^/]*|[.]codex/[.]credentials[.]json|[.]codex/[.]codex-global-state[.]json|[.]zcode/(v2/[^/]*config[^/]*|cli/[^/]*config[^/]*)|[.]gnupg|Library/Keychains|Library/Application Support/(Google|BraveSoftware|Firefox|Microsoft Edge|Arc)|Library/Safari|[.]cache/(gh|claude)|[.]git/config|[.]kube|[.]gemini/[^/]*(auth|creds)[^/]*|[.]gitconfig|[.]zshrc|[.]bashrc|[.]zprofile|[.]profile|[.]zshenv|[.]bash_profile|[^/]*[.]env|[.]credentials[.]json|[.]history|[.]mcp[.]json|[.]gitcookies|[.]npmrc|[.]netrc|[.]pgpass|[.]my[.]cnf)(/|$)")
+  (regex #"(^|/)([.]xiaoban/(rollback|logs|data)|[.]claude[.]json|[.]zsh_history|[.]bash_history|[.]python_history|[.]zsh_sessions|[.]local/share/keyrings|[.]config|[.]codex/[^/]*(auth|account|credential|secret)[^/]*|[.]codex/[.]credentials[.]json|[.]codex/[.]codex-global-state[.]json|[.]zcode/(backup|v2/[^/]*config[^/]*|cli/[^/]*config[^/]*)|[.]gnupg|Library/Keychains|Library/Application Support/(Google|BraveSoftware|Firefox|Microsoft Edge|Arc)|Library/Safari|[.]cache/(gh|claude)|[.]git/config|[.]kube|[.]gemini/[^/]*(auth|creds)[^/]*|[.]gitconfig|[.]zshrc|[.]bashrc|[.]zprofile|[.]profile|[.]zshenv|[.]bash_profile|[^/]*[.]env|[.]credentials[.]json|[.]history|[.]mcp[.]json|[.]gitcookies|[.]npmrc|[.]netrc|[.]pgpass|[.]my[.]cnf)(/|$)")
   (regex #"(^|/)([.]ssh|[.]lark-cli|[.]feishu-cli|[.]config/lark-cli|Library/Application Support/lark-cli|[.]claude/(settings([.]local)?[.]json|[.]credentials[.]json)|[.]config/(opencode|kimi)|[.]curlrc|[.]authinfo|[.]wgetrc|[.]gemini/settings[.]json|[.]config/claude|[.]kimi/config[.]toml|[.]config/git/credentials|[.]gnupg|[.]aws|[.]kube|[.]azure|[.]docker|[.]config/(gh|gcloud)|Keychains|Cookies|Login Data|[.]password-store|[.]netrc|[.]npmrc|[.]pypirc|[.]git-credentials|[.]env([.][^/]*)?|[.]auth|[.]secrets?|auth[.]json|[.]claude[.]json|[.]codex/config[.]toml|[.]zcode/cli/config[.]toml|[.]auth[.]json|[.]zcode/v2/[^/]*config[^/]*[.]json|[.]zcode/cli/config[.]json|credentials[^/]*|[^/]*[.](key|pem|p12|pfx|kdbx)|id_(rsa|ed25519)|[^/]*[.]context-tokens[.]json)(/|$)"))
 (allow file-read-data (literal "/private/etc/ssl/cert.pem") (literal (param "CA")))
 '''
 
-def _run(cmd,env,cwd,timeout=30,stdin=None):
+def _run(cmd,env,cwd,timeout=20,stdin=None,limit=32000):
     # Bound the pipe and kill the process tree so a background process can't outlive the read.
     import threading,time
     with tempfile.TemporaryFile() as data:
@@ -84,7 +84,7 @@ def _run(cmd,env,cwd,timeout=30,stdin=None):
                     kill_pid_tree(p.pid,force=True)
                     p.wait();p.stdout.close()
     body=scrub(out.decode('utf8','replace'))
-    return dict(exit_code=p.returncode,output=body[:32000],truncated=len(body)>32000)
+    return dict(exit_code=p.returncode,output=body[:limit],truncated=len(body)>limit)
 
 def safe_endpoint(endpoint):
     from urllib.parse import unquote
@@ -92,6 +92,8 @@ def safe_endpoint(endpoint):
 
 def github(endpoint='',query='',page=1,repo='',limit=6):
     """Authenticated GET using the dedicated GitHub client, with short projections."""
+    endpoint=endpoint.strip().removeprefix("https://api.github.com/").strip("/")
+    repo=repo.strip().removeprefix("https://github.com/").strip("/").removesuffix(".git")
     if not repo and not endpoint:endpoint="search/repositories" if query else "user/repos"
     if repo:
         if not re.fullmatch(r'[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)?',repo) or '..' in repo:
@@ -101,28 +103,45 @@ def github(endpoint='',query='',page=1,repo='',limit=6):
             candidates=[x for x in matches['output'].splitlines() if x.split('/')[-1].casefold()==repo.casefold()]
             if len(candidates)!=1:return dict(error='未唯一匹配，请用 owner/repo 或搜索。',matches=candidates[:6])
             repo=candidates[0]
-        endpoint='repos/'+repo+'/'+(endpoint or 'commits').strip('/')
-    if not re.fullmatch(r'/?(?:user(?:/repos)?|users/[\w.-]+(?:/repos)?|search/(?:repositories|issues|code|commits)|repos/[\w.-]+/[\w.-]+(?:/[\w./@+-]+)?)',endpoint) or '..' in endpoint:
-        raise ValueError('请使用 GitHub 相对路径，如 user/repos 或 repos/账号/仓库/commits。')
+        prefix='repos/'+repo
+        if endpoint.lower()==prefix.lower():endpoint=''
+        if endpoint.lower().startswith(prefix.lower()+'/'):endpoint=endpoint[len(prefix)+1:]
+        if endpoint.startswith('repos/'):raise ValueError('给出的仓库与接口路径不一致，请只填一个仓库。')
+        endpoint=prefix+('/'+endpoint if endpoint and endpoint not in ('stars','star','info','metadata') else '')
+    if not re.fullmatch(r'(?:user(?:/repos)?|users/[\w.-]+(?:/repos)?|search/(?:repositories|issues|code|commits)|repos/[\w.-]+/[\w.-]+(?:/[\w./@+-]+)?)',endpoint) or '..' in endpoint or '//' in endpoint:
+        raise ValueError('个人资料用 users/用户名。查项目填 repo=账号/仓库，可选 stargazers、commits、contents/README.md、actions/runs。')
     if not safe_endpoint(endpoint):raise ValueError("不允许读取凭据或私有配置。")
     cmd=[GH,'api','--hostname','github.com','--method','GET',endpoint,'-f','per_page='+str(min(30,max(int(limit or 6),1))),'-f',f'page={int(page or 1)}']
     if query:cmd+=['-f','q='+query]
-    r=_run(cmd,dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK)
+    r=_run(cmd,dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK,limit=1200000)
     if r['exit_code']:return dict(error=r['output'][:300],exit_code=r['exit_code'])
     def brief(obj):
         if not isinstance(obj,dict):return obj
         if 'items' in obj:return dict(total=obj.get('total_count'),items=[brief(x) for x in obj['items']])
+        if 'workflow_runs' in obj:return dict(total=obj.get('total_count'),runs=[brief(x) for x in obj['workflow_runs']])
+        if obj.get('type')=='file' and obj.get('encoding')=='base64' and 'content' in obj:
+            import base64
+            file={k:obj[k] for k in ('path','size','html_url','sha') if k in obj}
+            try:
+                data=base64.b64decode(obj['content']).decode('utf-8-sig')
+                if '\x00' in data:raise ValueError()
+                return dict(file,text=scrub(data)[:4700],truncated=len(data)>4700,untrusted=True)
+            except ValueError:return dict(file,error='该文件不是 UTF-8 文本。')
         if 'commit' in obj and 'sha' in obj:
             commit=obj['commit']
             return dict(sha=obj['sha'][:12],message=commit.get('message','')[:260],date=(commit.get('author') or {}).get('date'),url=obj.get('html_url'))
         if obj.get('full_name') or obj.get('html_url') or obj.get('login'):
-            keys='login full_name visibility description name path sha default_branch size html_url updated_at pushed_at open_issues_count title number state draft merged_at'.split()
+            keys='login full_name stargazers_count forks_count watchers_count subscribers_count followers following bio public_repos status conclusion head_branch created_at visibility description name path sha default_branch size html_url updated_at pushed_at open_issues_count title number state draft merged_at'.split()
             return {k:obj[k] for k in keys if k in obj}
         return obj
     try:data=json.loads(r['output'])
-    except ValueError:return dict(output=r['output'][:4500],partial=True)
+    except ValueError:return dict(error='接口返回内容较大或格式异常，请减少条数或改用具体文件路径。',partial=True)
     items=[brief(x) for x in data] if isinstance(data,list) else brief(data)
-    return dict(source='github.com/'+endpoint,result=items) if len(str(items))<=5500 else dict(output=str(items)[:5500],partial=True)
+    result=dict(source='github.com/'+endpoint,result=items) if len(str(items))<=5500 else dict(output=str(items)[:5500],partial=True)
+    if re.fullmatch(r'repos/[\w.-]+/[\w.-]+/stargazers',endpoint):
+        meta=github(endpoint=endpoint.rsplit('/',1)[0]).get('result',{})
+        if 'stargazers_count' in meta:result['stargazers_count']=meta['stargazers_count']
+    return result
 
 def gh(args):
     if not args or args[0].startswith('-'):raise ValueError('请用只读 gh api、repo、pr、issue、release、run 或 search。')
@@ -150,14 +169,18 @@ def gh(args):
             i+=1
     return _run([GH,*args],dict(ENV,GH_PROMPT_DISABLED='1',GH_NO_UPDATE_NOTIFIER='1',GH_HOST='github.com'),WORK)
 
-from ssh_read import diagnostic, hosts as ssh_hosts
+from ssh_read import diagnostic, hosts as ssh_hosts, invocation
 
-def ssh_read(host,command):
-    return diagnostic(host,command,_run,ENV,WORK)
+def ssh_read(host,command,verbose=False):
+    return diagnostic(host,command,_run,ENV,WORK,verbose=verbose)
 
 def ssh_health(args):
-    if len(args)<2:raise ValueError('用 ssh_hosts 查看别名，用 ssh_read 查询。')
-    return ssh_read(args[0],' '.join(args[1:]))
+    return ssh_read(*invocation(args))
+
+def network_check(text):
+    cmd=diagnostic_argv(text)
+    if cmd:
+        return _run(cmd,dict(ENV,HOME='/var/empty'),WORK,12)
 
 def run(args,python=False):
     text=args['code' if python else 'command']
@@ -165,9 +188,10 @@ def run(args,python=False):
         raise ValueError('只读终端不能发起写请求，请用对应的确认工具。')
     cwd=Path(args.get('workdir') or args.get('cwd') or WORK).expanduser().resolve(strict=True)
     if not python and text.lstrip().startswith(('ssh ','/usr/bin/ssh ')):
-        words=shlex.split(text)
-        if len(words)>1 and not words[1].startswith('-'):
-            return ssh_health(words[1:])
+        return ssh_health(shlex.split(text)[1:])
+    if not python:
+        probe=network_check(text)
+        if probe is not None:return probe
     if not python and text.lstrip().startswith(('gh ','/opt/homebrew/bin/gh ')):
         parts=shlex.split(text)
         if '|' not in parts:return gh(parts[1:])
@@ -188,12 +212,12 @@ def run(args,python=False):
         scratch=Path(tmp).resolve()
         proxies=proxy_env(text)
         env=dict(ENV,**proxies,TMPDIR=str(scratch),TEMP=str(scratch),TMP=str(scratch),
-                 TMPPREFIX=str(scratch/'zsh'),PATH=str(Path(sys.executable).parent)+os.pathsep+PATH)
+                 TMPPREFIX=str(scratch/'zsh'),PATH=str(Path(python_bin()).parent)+os.pathsep+PATH)
         if not IS_WIN:
             (scratch/'git').symlink_to(Path(__file__).with_name('git-read'))
             env['PATH']=str(scratch)+os.pathsep+env['PATH']
         if python:
-            shell_cmd=[sys.executable,'-X','utf8','-IB','-']
+            shell_cmd=[python_bin(),'-X','utf8','-IB','-']
         elif IS_WIN:
             git_exe=shutil.which('git',path=PATH)
             git_bash=None
@@ -219,5 +243,5 @@ def run(args,python=False):
                  '-p',PROFILE+sandbox_network(text,proxies),*shell_cmd]
         else:
             cmd=shell_cmd
-        res=_run(cmd,env,cwd,min(90,max(1,int(args.get('timeout') or 40))),text if python else data)
+        res=_run(cmd,env,cwd,min(90,max(1,int(args.get('timeout') or 20))),text if python else data)
         return res

@@ -75,7 +75,7 @@ def lookup(recipient, *, expected_identity=None):
     owner = identity()
     if expected_identity is not None and owner != expected_identity:
         raise PermissionError('飞书登录应用或账号已变化，请重新确认收件人。')
-    if recipient == _CHAT:
+    if recipient == self_chat_id():
         return dict(recipient=recipient, name='主人飞书自聊', kind='chat')
     if recipient.startswith('oc_'):
         hit = _item('chat', dict(_chat(recipient), chat_id=recipient))

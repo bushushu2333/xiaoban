@@ -3,7 +3,7 @@ import os,time,hashlib,sqlite3,json,uuid,logging,asyncio,shutil
 from pathlib import Path
 from datetime import datetime,timedelta
 from zoneinfo import ZoneInfo
-import agenda,artifacts
+import agenda,artifacts,brief
 from brain import clean,dump,ROOT,DATA,owner_title
 SH=ZoneInfo('Asia/Shanghai')
 def now():return datetime.now(SH)
@@ -25,6 +25,9 @@ class Ledger:
       id TEXT PRIMARY KEY, platform TEXT, mid TEXT, ts REAL, role TEXT, text TEXT, status TEXT,
       file TEXT, sha TEXT, ticket TEXT, version INTEGER, attempts INTEGER DEFAULT 0, due REAL DEFAULT 0,
       last_try REAL, receipt_at REAL, UNIQUE(platform,mid));
+    CREATE TABLE IF NOT EXISTS ordered_delivery(id TEXT PRIMARY KEY,parent TEXT);
+    CREATE TABLE IF NOT EXISTS mirrors(id TEXT PRIMARY KEY,parent TEXT,receipt_required INTEGER);
+    CREATE INDEX IF NOT EXISTS mirror_parent ON mirrors(parent);
     CREATE INDEX IF NOT EXISTS msg_time ON messages(ts);
     CREATE INDEX IF NOT EXISTS outbox ON messages(status,due);
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,kind TEXT,state TEXT,created REAL,updated REAL,
@@ -104,9 +107,12 @@ class Ledger:
  def supersede(self,i,state='paused'):
     self.sql('update jobs set version=version+1,state=?,updated=? where id=?',state,time.time(),i)
     self.sql("update messages set status='cancelled' where ticket=? and status='pending'",i)
+    self.sql("""update messages set status='cancelled' where status in ('waiting','pending')
+              and id in (select mirrors.id from mirrors join messages p on p.id=mirrors.parent where p.ticket=?)""",i)
  def queue(self,key,text,platform='feishu',file=None,ticket=None,ver=None,sha=None):
     if platform not in ('feishu','weixin'):raise ValueError()
-    txt=clean(text)
+    if file:platform='feishu'
+    txt=clean(brief.plain(text) or text) if platform=='weixin' else clean(text)
     if not txt:raise ValueError('空消息')
     key=str(uuid.uuid5(uuid.NAMESPACE_URL,'xiaoban/'+key))
     old=self.row('select status from messages where id=?',key)
@@ -115,14 +121,62 @@ class Ledger:
                  key,platform,time.time(),txt,str(file) if file else None,sha,ticket,ver)
         self.wake.set()
     return key
+ def report(self,key,text,*,origin='feishu',title='',files=(),ticket=None,ver=None,
+            urgent=False,force_feishu=False,summary_limit=380):
+    """Mirror after confirmed primary delivery; urgent short alerts can send in parallel."""
+    from contextlib import nullcontext
+    import channels
+    text=clean(text) or ('附件　'+Path(files[0][0]).name if files else '')
+    if not text:raise ValueError('空消息')
+    full=bool(force_feishu or files or len(text)>600)
+    platform='feishu' if full or urgent else origin
+    mirror=platform=='feishu' and (urgent or origin=='weixin')
+    if self.get('weixin')=='未配置':
+        platform='feishu';mirror=False
+    stale=self.get('weixin') in (channels.REFRESH,channels.LOGIN)
+    with nullcontext() if self.db.in_transaction else self.transaction():
+        msgid=str(uuid.uuid5(uuid.NAMESPACE_URL,'xiaoban/'+key+'/0'))
+        if self.row('select 1 from messages where id=?',msgid):return msgid
+        if stale and (mirror or platform=='weixin'):
+            platform='feishu';mirror=False
+            text+='\n'+self._wx_hint()
+        ids=[]
+        for n,part in enumerate(brief.chunks(text)):
+            ids.append(self.queue(key+'/'+str(n),part,platform,ticket=ticket,ver=ver))
+        for n,(path,sha,_) in enumerate(files):
+            ids.append(self.queue(key+'/file/'+str(n),'[文件] '+Path(path).name,file=path,sha=sha,ticket=ticket,ver=ver))
+        last=ids[-1]
+        if not ticket:
+            for prev,step in zip(ids,ids[1:]):self.sql('insert into ordered_delivery values(?,?)',step,prev)
+        if mirror:
+            msg=brief.preview(title,text,summary_limit,bool(files)) if full else brief.clip(brief.plain(text) or text,summary_limit)
+            wx=self.queue(key+'/short',msg,'weixin')
+            self.sql("insert into mirrors values(?,?,?)",wx,last,int(full))
+            if full:self.sql("update messages set status='waiting' where id=?",wx)
+        return msgid
+ def _wx_hint(self):
+    import channels
+    return channels.LOGIN if self.get('weixin')==channels.LOGIN else brief.REFRESH_NOTE
+ def _stop_mirrors(self,key):
+    self.sql("""update messages set status='cancelled' where status in ('waiting','pending')
+              and id in (select id from mirrors where parent=?)""",key)
  def ready(self,key):
     r=self.row('select * from messages where id=?',key)
     if not r or r['status']!='pending':return
+    if not r['ticket']:
+        prev=self.row("select status from messages where id=(select parent from ordered_delivery where id=?)",key)
+        if prev and prev['status']!='sent':
+            if prev['status'] in ('cancelled','failed'):
+                self.sql("update messages set status='cancelled' where id=?",key)
+                self._stop_mirrors(key)
+            return
     if r['ticket']:
         j=self.job(r['ticket'])
         if j and j['state']=='delivery_check' and j['version']==r['version']:return
         if not j or j['version']!=r['version'] or j['state'] not in ('delivering','active'):
-            self.sql("update messages set status='cancelled' where id=?",key);return
+            self.sql("update messages set status='cancelled' where id=?",key)
+            self._stop_mirrors(key)
+            return
         if self.row("select 1 from messages where ticket=? and version=? and rowid<(select rowid from messages where id=?) and status<>'sent'",r['ticket'],r['version'],key):return
         if self.row("select 1 from messages where role='user' and status in ('received','processing') and ts>? and id<>? and ts>?",j['created'],j['ref'],time.time()-55):return
     return r
@@ -132,19 +186,34 @@ class Ledger:
         self.sql("delete from messages where platform=? and mid=? and role='assistant' and status='history'",r['platform'],mid)
         self.sql("update messages set status='sent',ts=?,receipt_at=?,mid=? where id=?",t,t,mid,r['id'])
         if r['ticket'] and not self.row("select 1 from messages where ticket=? and version=? and status<>'sent'",r['ticket'],r['version']):
-            self.sql("update jobs set state='delivered',updated=? where id=? and state='delivering' and version=?",t,r['ticket'],r['version'])
+            job=self.job(r['ticket'])
+            final='partial' if job and json.loads(job['body']).get('outcome')=='partial' else 'delivered'
+            self.sql("update jobs set state=?,updated=? where id=? and state='delivering' and version=?",final,t,r['ticket'],r['version'])
+        self.sql("""update messages set status='pending' where status='waiting'
+                 and id in (select id from mirrors where parent=? and receipt_required=1)""",r['id'])
+        self.wake.set()
  def failure(self,r,safe=False):
     key=r['id'];attempt=r['attempts']+1
     retry=safe or (r['platform']=='feishu' and time.time()-r['ts']<3200)
-    if r['platform']=='weixin' and safe:
-        self.sql("update messages set platform='feishu',status='pending',due=0,text='微信未送达，先在飞书提醒主人。'||char(10)||text where id=?",key)
-        return
+    if r['platform']=='weixin':
+        mirror=self.row('select * from mirrors where id=?',key)
+        if mirror:
+            self.sql("update messages set status=? where id=?",'failed' if safe else 'unknown',key)
+            if safe:
+                hint=self._wx_hint()
+                if not self.sql("update messages set text=text||char(10)||? where id=? and status='pending' and file is null",hint,mirror['parent']).rowcount:
+                    self.queue('wx-refresh/'+str(now().date()),hint)
+            return
+        if safe:
+            self.sql("update messages set platform='feishu',status='pending',due=0,text=text||char(10)||? where id=?",self._wx_hint(),key)
+            return
     state='pending' if retry and attempt<7 else ('failed' if safe else 'unknown')
     self.sql('update messages set status=?,due=? where id=?',state,time.time()+min(300,2**attempt*3),key)
     if state in ('failed','unknown'):
+        if state=='failed':self._stop_mirrors(key)
         if r['ticket']:self.sql("update jobs set state='delivery_check' where id=? and version=?",r['ticket'],r['version'])
         if r['file']:self.queue('failed/'+key,f'{owner_title()}，'+Path(r['file']).name+' 暂时没拿到发送回执，文件已保留，我会等核实后再发。')
-        elif r['platform']=='weixin':self.queue('unknown/'+key,'微信没拿到回执，改在这里告诉主人～\n'+r['text'])
+        elif r['platform']=='weixin':self.queue('unknown/'+key,'微信没拿到回执，改在这里提醒你。\n'+r['text'])
  async def deliver(self,r):
     import channels
     key=r['id']
@@ -154,8 +223,9 @@ class Ledger:
             if p.resolve()!=p or hashlib.sha256(p.read_bytes()).hexdigest()!=r['sha']:raise ValueError()
         except Exception:
             self.sql("update messages set status='failed' where id=?",key)
-            if r['ticket']:self.mark(r['ticket'],'delivery_check')
-            self.queue('filefail/'+key,f'{owner_title()}，附件在发送前发生了变化，已经暂停交付。');return
+            self._stop_mirrors(key)
+            if r['ticket']:self.sql("update jobs set state='delivery_check',updated=? where id=? and version=?",time.time(),r['ticket'],r['version'])
+            self.queue('filefail/'+key,owner_title()+'，附件 '+p.name+' 在发送前发生了变化，已保留正文，未发这份附件。');return
     if not self.ready(key):return
     self.sql("update messages set status='sending',attempts=attempts+1,last_try=? where id=?",time.time(),key)
     try:
@@ -164,6 +234,7 @@ class Ledger:
         self.receipt(r,mid)
     except Exception as e:
         self.audit('delivery',r['platform'],0,type(e).__name__)
+        if r['platform']=='weixin' and str(e) in (channels.REFRESH,channels.LOGIN):self.set('weixin',str(e))
         self.failure(r,getattr(e,'safe_retry',False))
  async def outbox(self):
     while True:

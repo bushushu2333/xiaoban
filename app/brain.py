@@ -28,6 +28,10 @@ DEFAULT_CONFIG = {
     'plans': [],
     'api': [['deepseek', 'https://api.deepseek.com/v1', 'deepseek-chat']],
     'diary': '22:30',
+    'morning': '09:00',
+    'weixin_summary': False,
+    'approval_hours': 6,
+    'harness_order': ['zcode','codex','antigravity','openmausbot','claude','opencode'],
     'active_hours': [8, 22],
     'reflect_minutes': 90,
     'timezone': 'Asia/Shanghai',
@@ -101,8 +105,8 @@ async def api(route, messages, tools=(), deep=False):
     name, url, model = route[0], route[1], route[2]
     env_key = route[3] if len(route) > 3 else ''
     check_url(name, url)
-    body = dict(model=model, messages=messages, max_tokens=4500 if deep else 1600)
-    if str(model).startswith('deepseek'):
+    body = dict(model=model, messages=messages, max_tokens=8192 if deep else 4096)
+    if str(model).lower().startswith(('deepseek','glm-')):
         body['thinking'] = dict(type='enabled' if deep else 'disabled')
     if tools:
         body['tools'] = tools

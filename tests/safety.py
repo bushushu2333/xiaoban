@@ -76,6 +76,7 @@ async def test():
         assert not d.row('select 1 from messages where ticket=?', i)
         print('版本切换拦截旧交付验证通过')
 
+        d.set('weixin', 'ready')
         for k in range(3):
             routines.register(
                 p,
@@ -90,7 +91,8 @@ async def test():
                     urgent=True,
                 ),
             )
-        assert d.row("select count(*) n from messages where text like '%等待转换授权%'")['n'] == 1
+        alerts = d.rows("select platform,count(*) n from messages where role='assistant' and text like '%等待转换授权%' group by platform")
+        assert {r['platform']: r['n'] for r in alerts} == {'feishu': 1, 'weixin': 1}
         print('同一授权三条合一验证通过')
 
         a = agenda.edit(dict(action='add', task='示例待办事项', delay_minutes=1))
